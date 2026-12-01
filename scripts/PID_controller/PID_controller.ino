@@ -42,8 +42,8 @@ const float CAL_DUTY  = 0.30f;   // drive level while finding the end stops
 const int   DIR       = 1;       // set to -1 if positive drive CLOSES the plate
 
 // still need to get these numbers from Austin lol
-const bool  HAVE_CAL = false;
-const float CAL_CLOSED = 0.0f, CAL_OPEN = 0.0f, CAL_LIMP = 0.0f, CAL_SUM0 = 0.0f;
+const bool  HAVE_CAL = true;
+const float CAL_CLOSED = 0.0531f, CAL_OPEN = 0.7192f, CAL_LIMP = 0.1091f, CAL_SUM0 = 0.9374f;
 
 //  PI servo motor -> throttle controller initial values (need to tune!!) 
 const float KP = 1.5f, KI = 0.5f; // planning on no D for this system 
@@ -244,6 +244,7 @@ void handleCommand(String cmd) {
     recording = true;
     lastLogUs = 0;
     lastAmbMs = 0;
+    gaps = 0;
     int64_t t = esp_timer_get_time();
     Serial.printf("%lld,START,0\n", (long long)t);
     emit(t, "TARGET", lastAngle);
