@@ -5,7 +5,7 @@
 #include <Arduino.h>
 
 enum Mode { TEST, CALIBRATE, RUN };
-const Mode MODE = TEST;
+const Mode MODE = RUN;
 
 // ---------- Pins (match your wiring) ----------
 const int RPWM_PIN = 25, LPWM_PIN = 26;
@@ -22,8 +22,8 @@ const int   DIR       = 1;       // set to -1 if positive drive CLOSES the plate
 
 // ---------- Calibration values (fractions 0..1) ----------
 // Paste the numbers printed by CALIBRATE, then set HAVE_CAL = true.
-const bool  HAVE_CAL = false;
-const float CAL_CLOSED = 0.0f, CAL_OPEN = 0.0f, CAL_LIMP = 0.0f, CAL_SUM0 = 0.0f;
+const bool  HAVE_CAL = true;
+const float CAL_CLOSED = 0.0531f, CAL_OPEN = 0.7192f, CAL_LIMP = 0.1091f, CAL_SUM0 = 0.9374f;
 
 // ---------- Controller tuning (starting points) ----------
 const float KP = 1.5f, KI = 0.5f, KD = 0.0f;

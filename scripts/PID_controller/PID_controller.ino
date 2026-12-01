@@ -244,7 +244,6 @@ void handleCommand(String cmd) {
     recording = true;
     lastLogUs = 0;
     lastAmbMs = 0;
-    gaps = 0;
     int64_t t = esp_timer_get_time();
     Serial.printf("%lld,START,0\n", (long long)t);
     emit(t, "TARGET", lastAngle);
