@@ -13,7 +13,7 @@ import matplotlib
 matplotlib.use("Agg")          # no window: the GUI opens the saved PNG
 import matplotlib.pyplot as plt
 
-# config 
+# config
 PRESSURE_CHANNELS = ["AIN0", "AIN1", "AIN2", "AIN3"]
 CYL_NAMES = ["cyl1", "cyl2", "cyl3", "cyl4"]   # cylinder plumbed to each channel above
 CKP_CHANNEL = "FIO_STATE"
@@ -27,14 +27,18 @@ MANUAL_WINDOW_S = 1.0           # slice length for runs without steps.csv
 RPM_BIN = 250                   # heatmap bins for manual runs
 THR_BIN = 10
 
-# MAP sensor (absolute, plumbed to the intake plenum downstream of the throttle plate) on AIN4.
-# EDIT the two calibration points from your sensor's datasheet (linear: volts -> kPa absolute).
-MAP_CHANNEL = "AIN4"
-MAP_CAL_V = (0.5, 4.5)
-MAP_CAL_KPA = (10.0, 105.0)
+# load axis (manifold pressure) is pulled from the in-cylinder trace itself now - the
+# intake-stroke trough ~ trapped/manifold pressure - so there's no MAP sensor to read.
 MAP_BREAKPOINTS = [20, 30, 40, 50, 60, 70, 80]   # kPa abs rows of the VE table (ambient in Golden ~83 kPa)
+USE_IVC_PHASING = False        # True = phase the trough to intake-valve-closing via CKP (see cylinder_trapped_at_ivc, not finished)
+TROUGH_PCTL = 3                # robust low percentile for the intake trough, so one noisy sample can't set it
 
-# pressure transducer LUT taken from RIFE sensor website 
+# load axis display unit. math stays in kpa, this just changes the axis/console/csv. "kPa","MPa","bar"
+LOAD_UNIT = "MPa"
+_LOAD_DIV = {"kPa": 1.0, "MPa": 1000.0, "bar": 100.0}[LOAD_UNIT]   # divide kpa by this
+_LOAD_DEC = {"kPa": 0, "MPa": 3, "bar": 2}[LOAD_UNIT]             # decimals shown
+
+# pressure transducer LUT taken from RIFE sensor website
 PRESSURE_VOLTAGES = [0.5, 0.629, 0.758, 0.887, 1.016, 1.145, 1.274, 1.403, 1.532, 1.661, 1.790,
                      1.919, 2.048, 2.177, 2.306, 2.435, 2.564, 2.693, 2.822, 2.951, 3.080, 3.209,
                      3.338, 3.467, 3.596, 3.725, 3.854, 3.983, 4.112, 4.241, 4.370, 4.50]
@@ -57,11 +61,6 @@ def volts_to_kpa(v):
     out[lo] = lk[0] + (v[lo] - lv[0]) * (lk[1] - lk[0]) / (lv[1] - lv[0]) # replaces values below 0.5 V by extending table
     out[hi] = lk[-1] + (v[hi] - lv[-1]) * (lk[-1] - lk[-2]) / (lv[-1] - lv[-2])
     return out
-
-def volts_to_map_kpa(v):
-    (v0, v1), (k0, k1) = MAP_CAL_V, MAP_CAL_KPA
-    return k0 + (np.asarray(v, dtype=float) - v0) * (k1 - k0) / (v1 - v0)
-
 
 def load_lj(run_dir):
     meta_path = os.path.join(run_dir, "meta.json")
@@ -88,7 +87,7 @@ def load_lj(run_dir):
 
 def load_esp(run_dir, meta):
     """{type: (pc_time_array, value_array)}. ESP micros are mapped to PC time by assuming the
-    first logged line arrived right after START was sent (good to ~0.1 s, fine for ambient/throttle)."""
+    first logged line arrived right after START was sent (good to ~0.1 s, fine for ambient/throttle/MAP)."""
     path = os.path.join(run_dir, "esp.csv")
     rows = []
     if os.path.exists(path):
@@ -113,7 +112,7 @@ def load_esp(run_dir, meta):
 
 
 def tare_offsets(tare_dir):
-    # mean pressure 
+    # mean pressure
     data, names, _, _ = load_lj(tare_dir)
     return {ch: float(np.mean(volts_to_kpa(data[:, names.index(ch)]))) for ch in PRESSURE_CHANNELS}
 
@@ -186,6 +185,24 @@ def cylinder_peaks(p_abs, fs, rpm):
     return peaks
 
 
+def cylinder_troughs(p_abs, peaks):
+    """Intake-stroke pressure ~ trapped/manifold pressure: the low point between consecutive
+    compression peaks. Uses a low percentile, not the raw min, so one noisy sample can't set it."""
+    out = []
+    for a, b in zip(peaks[:-1], peaks[1:]):
+        seg = p_abs[a:b]
+        if seg.size >= 3:
+            out.append(float(np.percentile(seg, TROUGH_PCTL)))
+    return out
+
+
+def cylinder_trapped_at_ivc(p_abs, ckp_bits, fs, rpm):
+    """More accurate load: pressure at intake-valve-closing, phased off the CKP, instead of the raw
+    trough (which sits a bit below true MAP mid-intake). NOT FINISHED - needs the CKP edge phasing
+    and this engine's IVC crank angle. Returns None so callers fall back to cylinder_troughs."""
+    return None
+
+
 def analyze(run_dir, tare_dir=None):
     data, names, fs, meta = load_lj(run_dir)
     esp = load_esp(run_dir, meta)
@@ -193,7 +210,7 @@ def analyze(run_dir, tare_dir=None):
     lj_t0 = float(meta.get("lj_t0", meta.get("pc_start_sent", 0.0)))
 
     # ambient pressure: per-window ESP value, falling back to the whole-run median
-    run_amb = None 
+    run_amb = None
     if run_amb is None and "amb_P" in esp:
         run_amb = float(np.median(esp["amb_P"][1]))
     if run_amb is None:
@@ -204,7 +221,6 @@ def analyze(run_dir, tare_dir=None):
     gauge = {ch: volts_to_kpa(data[:, names.index(ch)]) - offsets[ch] for ch in PRESSURE_CHANNELS}
     mean_v = {ch: float(np.mean(data[:, names.index(ch)])) for ch in PRESSURE_CHANNELS}
     dead = [ch for ch in PRESSURE_CHANNELS if mean_v[ch] < DEAD_CHANNEL_V]
-    map_all = volts_to_map_kpa(data[:, names.index(MAP_CHANNEL)]) if MAP_CHANNEL in names else None
 
     windows, mode = build_windows(run_dir, meta, len(data), fs, esp)
     if not windows:
@@ -220,20 +236,22 @@ def analyze(run_dir, tare_dir=None):
         amb = esp_value(esp, ["amb_P"], w["t0"], w["t1"], pad=5.0)
         if amb != amb:
             amb = run_amb
+
         row = {"step": w["step"], "t_start_s": round(w["t0"] - lj_t0, 3),
                "duration_s": round((i1 - i0) / fs, 3), "rpm_target": w["rpm_target"],
                "rpm_meas": rpm, "throttle_pct": w["throttle"], "settled": w["settled"],
                "amb_kpa": amb, "amb_C": run_ambT,
-               "map_kpa": float(np.median(map_all[i0:i1])) if map_all is not None else np.nan}
-        ves, ves_map, peak_sets = [], [], {}
+               "map_kpa": np.nan}   # filled from the cylinder troughs after the loop below
+        ves, ves_map, traps, peak_sets = [], [], [], {}
         for ch, cyl in zip(PRESSURE_CHANNELS, CYL_NAMES):
             if ch in dead:
                 row.update({f"{cyl}_peak_kpa_abs": np.nan, f"{cyl}_PR": np.nan,
-                            f"{cyl}_VE": np.nan, f"{cyl}_cycles": 0})
+                            f"{cyl}_VE": np.nan, f"{cyl}_trap_kpa_abs": np.nan, f"{cyl}_cycles": 0})
                 continue
             p_abs = gauge[ch][i0:i1] + amb
             peaks = cylinder_peaks(p_abs, fs, rpm)
             peak_sets[cyl] = (i0, p_abs, peaks)
+            trap = np.nan
             if len(peaks) == 0:
                 pk = pr = ve = np.nan
             else:
@@ -241,12 +259,20 @@ def analyze(run_dir, tare_dir=None):
                 pr = pk / amb
                 ve = pr / FULL_CHARGE_PR
                 ves.append(ve)
-                if row["map_kpa"] == row["map_kpa"]:
-                    ves_map.append(pk / row["map_kpa"] / FULL_CHARGE_PR)   # speed-density VE (vs. MAP)
+                # trapped (manifold) pressure = intake-stroke trough of THIS cylinder
+                troughs = cylinder_troughs(p_abs, peaks)
+                if troughs:
+                    trap = float(np.median(troughs))
+                    traps.append(trap)
+                    ves_map.append(pk / trap / FULL_CHARGE_PR)   # VE vs. trapped pressure (self-consistent)
             row.update({f"{cyl}_peak_kpa_abs": pk, f"{cyl}_PR": pr,
-                        f"{cyl}_VE": ve, f"{cyl}_cycles": len(peaks)})
+                        f"{cyl}_VE": ve, f"{cyl}_trap_kpa_abs": trap, f"{cyl}_cycles": len(peaks)})
+        row["map_kpa"] = float(np.median(traps)) if traps else np.nan      # load = median trapped pressure across cylinders
         row["VE_mean"] = float(np.mean(ves)) if ves else np.nan            # vs. ambient (includes throttle loss)
-        row["VE_map"] = float(np.mean(ves_map)) if ves_map else np.nan     # vs. MAP (what an ECU VE table uses)
+        row["VE_map"] = float(np.mean(ves_map)) if ves_map else np.nan     # vs. trapped/manifold pressure
+        if LOAD_UNIT != "kPa":                                             # extra column in the display unit
+            mk = row["map_kpa"]
+            row[f"map_{LOAD_UNIT}"] = (mk / _LOAD_DIV) if mk == mk else np.nan
         rows.append(row)
         # trace plot: the highest-RPM window that found peaks
         if peak_sets and rpm == rpm and (trace_pick is None or rpm > trace_pick[0]):
@@ -387,17 +413,18 @@ def heatmap_map(rows, mode, path, run_name, dead, tared):
                 ax.text(xi, yi, f"{v * 100:.1f}", ha="center", va="center", fontsize=8,
                         color="white", fontweight="bold")
     ax.set_xticks(range(len(xs)), [f"{x:.0f}" for x in xs])
-    ax.set_yticks(range(len(ys)), [f"{y:.0f}" for y in ys])
+    # load axis, kpa internally but shown in LOAD_UNIT
+    ax.set_yticks(range(len(ys)), [f"{y / _LOAD_DIV:.{_LOAD_DEC}f}" for y in ys])
     ax.set_xlabel("RPM" + (" (target)" if mode == "sweep" else " (measured, binned)"))
-    ax.set_ylabel("Manifold pressure (kPa abs)")
+    ax.set_ylabel(f"Load - manifold pressure ({LOAD_UNIT} abs)")
     for s in ax.spines.values():
         s.set_visible(False)
     cb = fig.colorbar(im, ax=ax, fraction=0.04, pad=0.02)
     cb.set_label("VE (cells show VE %)")
     cb.ax.yaxis.set_major_formatter(matplotlib.ticker.PercentFormatter(1.0))
     cb.outline.set_visible(False)
-    notes = [f"VE = (P_peak/MAP) / CR^n, CR={COMPRESSION_RATIO}, n={POLYTROPIC_N}; "
-             "interpolated between sweep steps, gray = outside measured MAP"]
+    notes = [f"VE = (P_peak/P_trap) / CR^n, CR={COMPRESSION_RATIO}, n={POLYTROPIC_N}; "
+             "load from intake-stroke trough; interpolated between steps, gray = outside measured range"]
     if not tared:
         notes.append("NO TARE")
     if dead:
@@ -447,9 +474,9 @@ def main():
     run_name = os.path.basename(os.path.normpath(a.run))
     write_csv(rows, os.path.join(a.run, "results.csv"))
     trace_plot(trace_pick, fs, os.path.join(a.run, "traces.png"))
-    if any(r["map_kpa"] == r["map_kpa"] for r in rows):     # MAP logged -> RPM x MAP table
+    if any(r["map_kpa"] == r["map_kpa"] for r in rows):     # have load pressure -> RPM x load table
         heatmap_map(rows, mode, os.path.join(a.run, "ve_heatmap.png"), run_name, dead, tared)
-    else:                                                  # older runs without AIN4 -> RPM x throttle
+    else:                                                  # no load -> RPM x throttle
         heatmap(rows, mode, os.path.join(a.run, "ve_heatmap.png"), run_name, dead, tared)
 
     print(f"{run_name}: {mode} run, {len(rows)} windows, fs={fs:.0f} Hz, ambient {run_amb:.2f} kPa")
@@ -458,12 +485,13 @@ def main():
     if dead:
         print("WARNING: no signal on " + ", ".join(dead) + " (mean below "
               f"{DEAD_CHANNEL_V} V) - those cylinders were skipped")
-    print(f"{'step':>4} {'rpm_tgt':>8} {'rpm':>7} {'thr%':>5} {'MAP':>6} {'VE_mean':>8}  cycles/cyl")
+    print(f"{'step':>4} {'rpm_tgt':>8} {'rpm':>7} {'thr%':>5} {f'MAP({LOAD_UNIT})':>9} {'VE_mean':>8}  cycles/cyl")
     for r in rows:
         cyc = "/".join(str(r[f"{c}_cycles"]) for c in CYL_NAMES)
         fmt = lambda v, f: ("--" if v != v else format(v, f))
         print(f"{r['step']:>4} {fmt(r['rpm_target'], '.0f'):>8} {fmt(r['rpm_meas'], '.0f'):>7} "
-              f"{fmt(r['throttle_pct'], '.0f'):>5} {fmt(r['map_kpa'], '.1f'):>6} {fmt(r['VE_mean'] * 100, '.1f'):>7}%  {cyc}"
+              f"{fmt(r['throttle_pct'], '.0f'):>5} {fmt(r['map_kpa'] / _LOAD_DIV, f'.{_LOAD_DEC}f'):>9} "
+              f"{fmt(r['VE_mean'] * 100, '.1f'):>7}%  {cyc}"
               + ("" if r["settled"] else "  (not settled)"))
 
 

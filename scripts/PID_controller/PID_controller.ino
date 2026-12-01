@@ -4,19 +4,20 @@
 #include <Wire.h>
 #include <Adafruit_BMP280.h>
 
-// Pins: ESP32-C6-DevKitC-1 
-const int SIGNAL_PIN = 4;                       // crank/tooth signal  - soldered in 
-const int ESC_PIN = 5;                         // Predator throttle servo signal  - soldered in 
+// Pins: ESP32-C6-DevKitC-1
+const int SIGNAL_PIN = 4;                       // crank/tooth signal  - soldered in
+const int ESC_PIN = 5;                         // Predator throttle servo signal  - soldered in
 const int RPWM_PIN = 10, LPWM_PIN = 11;         // BTS7960 PWM inputs: connected to header pins
 const int R_EN_PIN = 22, L_EN_PIN = 23;         // BTS7960 enables: connected to header pins
 const int TPS1_PIN = 2, TPS2_PIN = 3;           // throttle position sensors (ADC1_CH2, ADC1_CH3) : conected to throttle body 6 pin connector (add screw terminals)
-const int I2C_SDA_PIN = 18, I2C_SCL_PIN = 19;   // ambient sensor - wired already 
+const int I2C_SDA_PIN = 18, I2C_SCL_PIN = 19;   // ambient sensor - wired already
+
 
 // Electronic speed control for PWM
 const int ESC_FREQ = 50, ESC_BITS = 14; // throttle servo control at 50 Hz
-const float ESC_MIN_US = 500.0f, ESC_MAX_US = 2500.0f; // 
+const float ESC_MIN_US = 500.0f, ESC_MAX_US = 2500.0f; //
 
-// RPM measurement 
+// RPM measurement
 const uint32_t posPerRev = 12;       // teeth including any missing ones
 const uint8_t  window = 12;
 const uint8_t  minInterval = 50;     // us, ignore edges closer than this (noise)
@@ -33,7 +34,7 @@ volatile bool     newMeasurement = false;
 volatile unsigned long lastEdge = 0;
 volatile unsigned long avgPeriod = 0;
 
-// settings for throttle drive 
+// settings for throttle drive
 const int   PWM_FREQ  = 15000; // fast for smooth changes
 const int   PWM_BITS  = 12;
 const int   PWM_MAX   = (1 << PWM_BITS) - 1;
@@ -41,17 +42,17 @@ const float MAX_DUTY  = 0.35f;   // hard cap on motor drive (0..1). Raise slowly
 const float CAL_DUTY  = 0.30f;   // drive level while finding the end stops
 const int   DIR       = 1;       // set to -1 if positive drive CLOSES the plate
 
-// still need to get these numbers from Austin lol
+// thanks Austin!
 const bool  HAVE_CAL = true;
 const float CAL_CLOSED = 0.0531f, CAL_OPEN = 0.7192f, CAL_LIMP = 0.1091f, CAL_SUM0 = 0.9374f;
 
-//  PI servo motor -> throttle controller initial values (need to tune!!) 
-const float KP = 1.5f, KI = 0.5f; // planning on no D for this system 
-const float KFF_UP = 0.4f, KFF_DOWN = 0.4f; 
+//  PI servo motor -> throttle controller initial values (need to tune!!)
+const float KP = 1.5f, KI = 0.5f; // planning on no D for this system
+const float KFF_UP = 0.4f, KFF_DOWN = 0.4f;
 const float I_MAX = 0.3f;
 const float DEADBAND = 0.01f;
 
-// timing 
+// timing
 const unsigned long CTRL_PERIOD_US = 2000;     // 500 Hz throttle loop
 const unsigned long LOG_PERIOD_US  = 40000;    // 25 Hz throttle log
 const unsigned long AMB_PERIOD_MS  = 10000;     // 0.1 Hz ambient log, since temp and pressure should barely change
@@ -75,8 +76,8 @@ String rx;
 void IRAM_ATTR ISR() {
   unsigned long currTime = micros();
   uint32_t dt = currTime - lastEdge; // time since last edge
-  if (dt < minInterval) return; // reject any noise 
-  lastEdge = currTime; 
+  if (dt < minInterval) return; // reject any noise
+  lastEdge = currTime;
 
   if (prevDt == 0) {
     prevDt = dt;
@@ -88,7 +89,7 @@ void IRAM_ATTR ISR() {
     gapCount++;
     return;
   }
-  lastWasGap = false; 
+  lastWasGap = false;
   prevDt = dt;
 
   sumDt += dt;
@@ -102,16 +103,16 @@ void IRAM_ATTR ISR() {
 }
 
 
-// ----- Electronic Speed Control method 
+// ----- Electronic Speed Control method
 void escWrite(float angle) {
   angle = constrain(angle, 0.0f, 180.0f); // limit angle input because servo is 180 degree
   float us = ESC_MIN_US + angle / 180.0f * (ESC_MAX_US - ESC_MIN_US); // get pulse width in us from angle out of full-scale range
-  uint32_t duty = (uint32_t)(us / 20000.0f * ((1 << ESC_BITS) - 1) + 0.5f); // convert pulse width to timer counts (0-16383 for 14 bit timer)  
+  uint32_t duty = (uint32_t)(us / 20000.0f * ((1 << ESC_BITS) - 1) + 0.5f); // convert pulse width to timer counts (0-16383 for 14 bit timer)
   ledcWrite(ESC_PIN, duty); // write PWM with new duty cycle
-  lastAngle = angle; // set in lastAngle for logging 
+  lastAngle = angle; // set in lastAngle for logging
 }
 
-// ----- throttle hardware helpers: copied from throttle.ino 
+// ----- throttle hardware helpers: copied from throttle.ino
 // both sides of the H bridge need to be high for it to turn on, so enable  both pins when we want it on
 void enableDriver(bool on) {
   digitalWrite(R_EN_PIN, on ? HIGH : LOW);
@@ -120,24 +121,26 @@ void enableDriver(bool on) {
 
 // drive throttle body: -1 closes it at full force, 1 opens it at full force
 void drive(float cmd) {   // -1..1, clamped to MAX_DUTY to protect gears
-  cmd = constrain(cmd * DIR, -MAX_DUTY, MAX_DUTY); 
+  cmd = constrain(cmd * DIR, -MAX_DUTY, MAX_DUTY);
   int duty = (int)(fabsf(cmd) * PWM_MAX); // duty is truncated absolute value of cmd time max counts
-  ledcWrite(RPWM_PIN, cmd > 0 ? duty : 0);  // if positive command, right side pin is set (opens throttle body) 
+  ledcWrite(RPWM_PIN, cmd > 0 ? duty : 0);  // if positive command, right side pin is set (opens throttle body)
   ledcWrite(LPWM_PIN, cmd < 0 ? duty : 0); // if negative command, left side pin is set, to close throttle body
 }
 
-void stopAll() { // sets all pins to 0 to stop movement on throttle body and return it to closed position 
+void stopAll() { // sets all pins to 0 to stop movement on throttle body and return it to closed position
   ledcWrite(RPWM_PIN, 0);
   ledcWrite(LPWM_PIN, 0);
   enableDriver(false);
 }
 
-// reads voltavge from throttle body as fraction of ADC full scale range from potentiometer on throttle body  
+// reads voltavge from throttle body as fraction of ADC full scale range from potentiometer on throttle body
 float readPin(int pin, int n = 8) {
   long total = 0;
   for (int i = 0; i < n; i++) total += analogRead(pin);
   return (float)total / n / 4095.0f; // average reading over 8 reads
 }
+
+
 
 // safety check for throttle readings. if reading is 1.0 or 0.0 theres probably a short or broken wire or something isn't connected correctly because throttle never sits all the way closed or open
 bool plausible(float a, float b, float sum0) {
@@ -148,8 +151,8 @@ bool plausible(float a, float b, float sum0) {
 
 
 // ---------- Throttle closed loop control ---
-// start control 
-void startControl() { 
+// start control
+void startControl() {
   if (ctrlOn) return; // return immediately if already running
   integ = 0; // else reset values
   prevErr = 0;
@@ -190,9 +193,9 @@ void controlStep() {
 
   if (!ctrlOn) return; // if control isn't on stop here (we still can log but won't change the throttle position)
 
-  float err = target - pos; // feed forward error 
-  float kff = (pos > limpN) ? KFF_UP : KFF_DOWN; // pos -limp position is the spring force required to push to intended position 
-  float ff = kff * (pos - limpN); // if above limp hold open, if - we're more closed so spring needs to hold closed 
+  float err = target - pos; // feed forward error
+  float kff = (pos > limpN) ? KFF_UP : KFF_DOWN; // pos -limp position is the spring force required to push to intended position
+  float ff = kff * (pos - limpN); // if above limp hold open, if - we're more closed so spring needs to hold closed
   float cmd;
 
   if (fabsf(err) < DEADBAND) { // if we're close enough (error less than deadband) just hold it there
@@ -218,18 +221,18 @@ bool ambientBegin() {
   return false;   // last time answered at 0x77, who knows if thats permanent
 }
 
-// read temperature and pressure from BMP280 
+// read temperature and pressure from BMP280
 void ambientRead(float &tC, float &pKpa) {
   tC = bmp.readTemperature();
-  pKpa = bmp.readPressure() / 1000.0f;   // absolute pressure, divide by 1000 to get kPa 
+  pKpa = bmp.readPressure() / 1000.0f;   // absolute pressure, divide by 1000 to get kPa
 }
 
-// helper for logging 
+// helper for logging
 void emit(int64_t t, const char *type, float value) {
   Serial.printf("%lld,%s,%.4f\n", (long long)t, type, value);
 }
 
-// serial commands 
+// serial commands
 bool isNumberStart(const String &s) {
   return s.length() > 0 && (isDigit(s[0]) || s[0] == '.');
 }
@@ -287,21 +290,21 @@ void setup() {
   Serial.begin(115200);
 
   pinMode(SIGNAL_PIN, INPUT_PULLUP); // crankshaft position input signal, set with input pullup just in case wiring on LM1815 is wonk and pull up resistor isn't enough
-  attachInterrupt(digitalPinToInterrupt(SIGNAL_PIN), ISR, FALLING); // using interrupts to count CKP signal, 
+  attachInterrupt(digitalPinToInterrupt(SIGNAL_PIN), ISR, FALLING); // using interrupts to count CKP signal,
 
   pinMode(R_EN_PIN, OUTPUT);
   pinMode(L_EN_PIN, OUTPUT);
   enableDriver(false);
-  
+
   // using ledc for generic PWM not LED control (timer will work well even ESP32 is busy reading ckp signals etc.)
-  ledcAttach(ESC_PIN, ESC_FREQ, ESC_BITS);     // core 3.x API,  
+  ledcAttach(ESC_PIN, ESC_FREQ, ESC_BITS);     // core 3.x API,
   escWrite(0);
   ledcAttach(RPWM_PIN, PWM_FREQ, PWM_BITS);
   ledcAttach(LPWM_PIN, PWM_FREQ, PWM_BITS);
   ledcWrite(RPWM_PIN, 0);
   ledcWrite(LPWM_PIN, 0);
 
-  analogReadResolution(12); // native resolution of esp32 
+  analogReadResolution(12); // native resolution of esp32
   analogSetPinAttenuation(TPS1_PIN, ADC_11db); // we expect to see about 3.0V input so we need to attenuate because the internal ADC can only read 0-1V
   analogSetPinAttenuation(TPS2_PIN, ADC_11db);
 
@@ -358,14 +361,14 @@ void loop() {
     newMeasurement = false;
     interrupts();
     RPM = 0;
-    if (millis() - lastStallPrint >= 100) { 
+    if (millis() - lastStallPrint >= 100) {
       lastStallPrint = millis();
       Serial.printf("%lld,RPM,0\n", (long long)esp_timer_get_time()); // if stalled print 0 RPM
     }
   }
 
   // throttle log (25 Hz)
-  if (!faulted && (nowUs - lastLogUs >= LOG_PERIOD_US)) { 
+  if (!faulted && (nowUs - lastLogUs >= LOG_PERIOD_US)) {
     lastLogUs = nowUs;
     int64_t t = esp_timer_get_time();
     emit(t, "tps1", lastTps1);

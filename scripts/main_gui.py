@@ -71,6 +71,8 @@ if "CTkFont" in _theme:
 PRESSURE_VOLTAGES = [0.5, 0.629, 0.758, 0.887, 1.016, 1.145, 1.274, 1.403, 1.532, 1.661, 1.790, 1.919, 2.048, 2.177, 2.306, 2.435, 2.564, 2.693, 2.822, 2.951, 3.080, 3.209, 3.338, 3.467, 3.596, 3.725, 3.854, 3.983, 4.112, 4.241, 4.370, 4.50]
 PRESSURE_VALUES = [0.0, 44.5, 89.0, 133.5, 177.9, 222.4, 266.9, 311.4, 355.9, 400.4, 444.8, 489.3, 533.8, 578.3, 622.8, 667.3, 711.7, 756.2, 800.7, 845.2, 889.7, 934.2, 978.6, 1023.1, 1067.6, 1112.1, 1156.6, 1201.1, 1245.5, 1290.0, 1334.5, 1379.0]
 
+RPM_FLAG_TEXT = {1: "Uneven teeth / noise", 2 : "over-spped / noise"}
+
 
 def parse_list(text):
     """'1500,2000,2500' or '1000:3000:500' (start:stop:step, inclusive) -> list of floats."""
@@ -210,6 +212,9 @@ class App(ctk.CTk):
         self.live_label = ctk.CTkLabel(right, text="", text_color=MUTED, justify="left", anchor="w")
         self.live_label.pack(anchor="w", padx=24, pady=(12, 0))
 
+        self.signal_label = ctk.CTkLabel(right, text="", justify="left", anchor="w")
+        self.signal_label.pack(anchor="w", padx=24, pady=(6, 0))
+
         ctk.CTkButton(right, text="Reconnect ESP32", height=36, fg_color="transparent", border_width=2,
                       border_color=SILVER, hover_color=FIELD_BG, command=self.connect_serial).pack(fill="x", padx=24, pady=(10, 0))
 
@@ -262,6 +267,7 @@ class App(ctk.CTk):
         """Twice a second, show the newest values received. '--' means nothing arrived recently."""
         if not self.is_running:
             self.live_label.configure(text="Live readings appear here while recording", text_color=MUTED)
+            self.signal_label.configure(text="")
         else:
             def show(key, max_age, fmt):
                 v = self.fresh(key, max_age)
@@ -278,6 +284,17 @@ class App(ctk.CTk):
                 lines += [f"AIN{i}:  {ls[i]:.3f} V" for i in range(4)]
             missing = self.fresh("amb_T", 12.0) is None or self.fresh("amb_P", 12.0) is None
             self.live_label.configure(text="\n".join(lines), text_color="#ffb347" if missing else WHITE)
+            flag = self.fresh("RPM_FLAG", 2.0)
+            rejrate = self.fresh("RPM_REJECTS", 2.0)
+            rpm_ok = self.fresh("RPM", 1.5) is not None
+            if flag is not None:
+                reason = RPM_FLAG_TEXT.get(int(flag), f"code {int(flag)}")
+                extra = "" if rejrate is None else f"  ({rejrate:.0f}/s)"
+                self.signal_label.configure(text=f"⚠ CKP signal: {reason}{extra}", text_color="#ff5c5c")
+            elif rpm_ok:
+                self.signal_label.configure(text="CKP signal: OK", text_color="#7CCB7C")
+            else:
+                self.signal_label.configure(text="CKP signal: no RPM", text_color=MUTED)
         self.after(500, self.update_live)
 
     # ---------------- serial helpers ----------------
