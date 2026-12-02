@@ -13,6 +13,8 @@ import matplotlib
 matplotlib.use("Agg")          # no window: the GUI opens the saved PNG
 import matplotlib.pyplot as plt
 
+from pressure_rpm import rpm_from_pressure   # RPM from compression peaks, used when the CKP has no signal
+
 # config
 PRESSURE_CHANNELS = ["AIN0", "AIN1", "AIN2", "AIN3"]
 CYL_NAMES = ["cyl1", "cyl2", "cyl3", "cyl4"]   # cylinder plumbed to each channel above
@@ -32,6 +34,8 @@ THR_BIN = 10
 MAP_BREAKPOINTS = [20, 30, 40, 50, 60, 70, 80]   # kPa abs rows of the VE table (ambient in Golden ~83 kPa)
 USE_IVC_PHASING = False        # True = phase the trough to intake-valve-closing via CKP (see cylinder_trapped_at_ivc, not finished)
 TROUGH_PCTL = 3                # robust low percentile for the intake trough, so one noisy sample can't set it
+RPM_AGREE = 0.05               # CKP RPM is used only if it is within 5 % of the pressure RPM (when both exist);
+                               # otherwise the CKP is assumed noisy and the pressure RPM is used
 
 # load axis display unit. math stays in kpa, this just changes the axis/console/csv. "kPa","MPa","bar"
 LOAD_UNIT = "MPa"
@@ -79,6 +83,17 @@ def load_lj(run_dir):
     if raw.size == 0:
         fail(f"lj.bin in {run_dir} is empty")
     data = raw.reshape(-1, n)
+    # LJM writes -9999.0 for scans the device had to skip (buffer overflow). Keep their place in time,
+    # but replace them with the last good scan so they can't become fake troughs / fake CKP edges.
+    bad = (data == -9999.0).any(axis=1)
+    if bad.any():
+        print(f"WARNING: {int(bad.sum())} skipped LabJack scans in {run_dir} (filled with previous value)")
+        if bad.all():
+            fail(f"every LabJack scan in {run_dir} was skipped")
+        first_good = int(np.argmax(~bad))
+        keep = np.where(~bad, np.arange(len(data)), first_good)   # leading skipped scans take the first good one
+        np.maximum.accumulate(keep, out=keep)
+        data = data[keep]
     for ch in PRESSURE_CHANNELS + [CKP_CHANNEL]:
         if ch not in names:
             fail(f"channel {ch} not in this run (channels: {names})")
@@ -232,14 +247,25 @@ def analyze(run_dir, tare_dir=None):
         i1 = min(len(data), int(round((w["t1"] - lj_t0) * fs)))
         if i1 - i0 < int(0.2 * fs):
             continue
-        rpm, _ = window_rpm(ckp_all[i0:i1], fs)
+        # RPM from two independent sources: crank sensor edges (FIO0) and cylinder pressure peaks
+        rpm_ckp, _ = window_rpm(ckp_all[i0:i1], fs)
+        live = [ch for ch in PRESSURE_CHANNELS if ch not in dead]
+        rpm_p = (rpm_from_pressure(np.column_stack([gauge[ch][i0:i1] for ch in live]), fs,
+                                   MIN_PEAK_PROMINENCE_KPA)[0] if live else float("nan"))
+        if rpm_ckp == rpm_ckp and (rpm_p != rpm_p or abs(rpm_ckp - rpm_p) <= RPM_AGREE * rpm_p):
+            rpm, rpm_src = rpm_ckp, "ckp"            # CKP works (and agrees with pressure, if available)
+        elif rpm_p == rpm_p:
+            rpm, rpm_src = rpm_p, "pressure"         # no CKP signal, or CKP disagrees (noise)
+        else:
+            rpm, rpm_src = float("nan"), "none"
         amb = esp_value(esp, ["amb_P"], w["t0"], w["t1"], pad=5.0)
         if amb != amb:
             amb = run_amb
 
         row = {"step": w["step"], "t_start_s": round(w["t0"] - lj_t0, 3),
                "duration_s": round((i1 - i0) / fs, 3), "rpm_target": w["rpm_target"],
-               "rpm_meas": rpm, "throttle_pct": w["throttle"], "settled": w["settled"],
+               "rpm_meas": rpm, "rpm_source": rpm_src, "rpm_ckp": rpm_ckp, "rpm_pressure": rpm_p,
+               "throttle_pct": w["throttle"], "settled": w["settled"],
                "amb_kpa": amb, "amb_C": run_ambT,
                "map_kpa": np.nan}   # filled from the cylinder troughs after the loop below
         ves, ves_map, traps, peak_sets = [], [], [], {}
@@ -485,11 +511,17 @@ def main():
     if dead:
         print("WARNING: no signal on " + ", ".join(dead) + " (mean below "
               f"{DEAD_CHANNEL_V} V) - those cylinders were skipped")
-    print(f"{'step':>4} {'rpm_tgt':>8} {'rpm':>7} {'thr%':>5} {f'MAP({LOAD_UNIT})':>9} {'VE_mean':>8}  cycles/cyl")
+    src = {}
+    for r in rows:
+        src[r["rpm_source"]] = src.get(r["rpm_source"], 0) + 1
+    print("RPM source per window: " + ", ".join(f"{k} {v}" for k, v in src.items())
+          + "   (rpm column: C = crank sensor, P = from pressure peaks)")
+    print(f"{'step':>4} {'rpm_tgt':>8} {'rpm':>8} {'thr%':>5} {f'MAP({LOAD_UNIT})':>9} {'VE_mean':>8}  cycles/cyl")
     for r in rows:
         cyc = "/".join(str(r[f"{c}_cycles"]) for c in CYL_NAMES)
         fmt = lambda v, f: ("--" if v != v else format(v, f))
-        print(f"{r['step']:>4} {fmt(r['rpm_target'], '.0f'):>8} {fmt(r['rpm_meas'], '.0f'):>7} "
+        tag = {"ckp": " C", "pressure": " P"}.get(r["rpm_source"], "  ")
+        print(f"{r['step']:>4} {fmt(r['rpm_target'], '.0f'):>8} {fmt(r['rpm_meas'], '.0f') + tag:>8} "
               f"{fmt(r['throttle_pct'], '.0f'):>5} {fmt(r['map_kpa'] / _LOAD_DIV, f'.{_LOAD_DEC}f'):>9} "
               f"{fmt(r['VE_mean'] * 100, '.1f'):>7}%  {cyc}"
               + ("" if r["settled"] else "  (not settled)"))

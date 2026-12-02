@@ -6,7 +6,8 @@
 #
 # Live values for the GUI (updated ~10x per second while streaming):
 #   last_scan  average of each channel over the newest ~0.1 s block (for the live readout)
-#   health     dict of statistics on the last HEALTH_WINDOW_S of RAW AIN data (for the Health panel)
+#   health     dict of statistics on the last HEALTH_WINDOW_S of RAW AIN data (for the Health panel),
+#              including "rpm": engine speed from the cylinder pressure peaks (None when not turning)
 
 import json
 import os
@@ -17,6 +18,8 @@ from collections import deque
 import numpy as np
 from labjack import ljm
 
+from pressure_rpm import rpm_from_pressure   # engine RPM from the cylinder pressure peaks (pressure_rpm.py)
+
 FS = 15000  # Hz per channel, subject to change
 # AIN0-3: pressure sensors (volts). FIO_STATE: FIO0-7 as one 8-bit value; bit 0 = FIO0 = crank tooth signal.
 LJ_NAMES = ["AIN0", "AIN1", "AIN2", "AIN3", "FIO_STATE"]
@@ -25,6 +28,7 @@ HEALTH_WINDOW_S = 1.0   # statistics are computed over this much of the newest r
 HP_WINDOW_S = 0.05      # high-pass for the common-mode check: subtract a 50 ms moving average, which removes
                         # slow pressure changes (throttle transients) but keeps 60 Hz hum and intake pulses
 SKIPPED = -9999.0       # LJM fills skipped scans (device buffer overflow) with this value
+RPM_MIN_PROMINENCE_V = 0.06   # smallest compression bump counted for pressure RPM (~20 kPa on the 0.5-4.5 V sensors)
 
 
 class LJLogger:
@@ -90,6 +94,10 @@ class LJLogger:
             "skipped": skipped, "dev_backlog": dev_backlog, "ljm_backlog": ljm_backlog,
             "ac_std": None, "corr": None,
         }
+        # engine RPM from the compression peaks (None if the engine is stopped or the signal is untrustworthy)
+        rpm, n_cyl = rpm_from_pressure(a, self.fs, RPM_MIN_PROMINENCE_V)
+        h["rpm"] = rpm if rpm == rpm else None
+        h["rpm_cyl"] = n_cyl
         w = max(1, int(self.fs * HP_WINDOW_S))
         if len(a) > 2 * w:
             # trailing moving average via cumulative sum, then subtract it = high-passed signal

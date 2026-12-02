@@ -56,10 +56,11 @@ NO_RPM_ABORT_S = 5.0    # abort the sweep if RPM is missing OR 0 for this long (
 CKP_WINDOW_S = 1.0          # judge the signal on the RPM readings from the last second
 RPM_MAX_PLAUSIBLE = 16000   # CBR600RR redline is ~15k; anything above this is noise
 RPM_MAX_SPREAD = 0.20       # (max - min) / median above this within the window = jumping around = noise
+RPM_AGREE = 0.05            # crank-sensor RPM and pressure RPM (from DAQ.py) should agree within 5 %
 
 # ---- LabJack watchdog ----
-LJ_REQUIRED = True      # True: refuse to start / stop the recording if the LabJack is missing or stops streaming.
-                        # Set False to allow ESP-only runs (e.g. RPM debugging); it then only warns.
+LJ_REQUIRED = False     # False: record ESP32 data even if the LabJack is missing or stops (it only warns).
+                        # True: refuse to start / stop the recording if the LabJack is missing or stops streaming.
 LJ_START_GRACE_S = 3.0  # time allowed after START for the LabJack stream to deliver its first scans
 LJ_STALL_S = 2.0        # no new LabJack scan for this long while recording = stream died
 LJ_CHECK_MS = 500       # how often the watchdog runs while recording
@@ -396,7 +397,8 @@ class App(ctk.CTk):
                 return "--" if v is None else fmt.format(v)
             pos = self.fresh("pos", 1.0)      # throttle plate position 0..1 (only sent while throttle control is on)
             lines = [
-                "RPM:  " + show("RPM", 1.5, "{:.0f}"),
+                "RPM (crank sensor):  " + show("RPM", 1.5, "{:.0f}"),
+                "RPM (pressure):  " + ("--" if self.pressure_rpm() is None else f"{self.pressure_rpm():.0f}"),
                 "Throttle plate:  " + ("--" if pos is None else f"{pos * 100:.0f} %"),
                 "Ambient temp:  " + show("amb_T", 12.0, "{:.1f} C"),       # ESP sends ambient every 10 s,
                 "Ambient pressure:  " + show("amb_P", 12.0, "{:.2f} kPa"), # so allow 12 s before showing '--'
@@ -420,13 +422,18 @@ class App(ctk.CTk):
 
             # Health panel: every problem found, worst color wins
             now = time.time()
-            issues = self.analog_health(now) + self.throttle_health(now) + self.engine_health(now)
+            issues = (self.analog_health(now) + self.rpm_agreement(now)
+                      + self.throttle_health(now) + self.engine_health(now))
             if not issues:
                 h = self.daq.health
-                waiting = h is None or h["n"] < AIN_MIN_SPAN_S * h["fs"]
-                self.health_label.configure(text="Health: waiting for LabJack data..." if waiting
-                                            else "Health: all checks OK",
-                                            text_color=MUTED if waiting else "#7CCB7C")
+                if not self.daq.running:     # recording without the LabJack
+                    self.health_label.configure(text="Health: OK (pressure checks off - no LabJack)",
+                                                text_color=MUTED)
+                else:
+                    waiting = h is None or h["n"] < AIN_MIN_SPAN_S * h["fs"]
+                    self.health_label.configure(text="Health: waiting for LabJack data..." if waiting
+                                                else "Health: all checks OK",
+                                                text_color=MUTED if waiting else "#7CCB7C")
             else:
                 color = "#ff5c5c" if any(sev == "red" for sev, _ in issues) else "#ffb347"
                 self.health_label.configure(text="\n".join("⚠ " + msg for _, msg in issues), text_color=color)
@@ -498,6 +505,31 @@ class App(ctk.CTk):
             issues.append(("red", f"Throttle plate stuck: pos {pos * 100:.0f} % vs target {target * 100:.0f} % "
                                   f"for {now - self.plate_bad_since:.0f} s"))
         return issues
+
+    def pressure_rpm(self):
+        """Engine RPM that DAQ.py computed from the cylinder pressure peaks (last ~1 s), or None
+        (no LabJack, engine stopped, or the pressure signal isn't trustworthy)."""
+        h = self.daq.health
+        if h is None or time.time() - h["t"] > 1.0:
+            return None
+        return h.get("rpm")
+
+    def rpm_agreement(self, now):
+        """Compare the two independent RPM sources. Only judged when the pressure RPM exists,
+        i.e. the engine is definitely turning."""
+        rp = self.pressure_rpm()
+        if rp is None:
+            return []
+        recent = [r for t, r in self.rpm_hist if t >= now - CKP_WINDOW_S]
+        if not recent:
+            return []                                  # ESP not logging: shown by the CKP status line
+        ckp = sorted(recent)[len(recent) // 2]         # median crank-sensor RPM over the last second
+        if ckp == 0:
+            return [("orange", f"Engine turning ({rp:.0f} RPM from pressure) but crank sensor reads 0")]
+        if abs(ckp - rp) > RPM_AGREE * rp:
+            return [("orange", f"Crank sensor {ckp:.0f} RPM vs pressure {rp:.0f} RPM disagree "
+                               f"(> {RPM_AGREE * 100:.0f} %)")]
+        return []
 
     def engine_health(self, now):
         """During a sweep: servo opened all the way (ANGLE_MAX) but RPM still below target."""
@@ -648,15 +680,16 @@ class App(ctk.CTk):
 
         # check the LabJack BEFORE sending START, so a missing LabJack is caught immediately
         # (is_running is already True here, so call labjack_present() directly)
-        ok, msg = labjack_present()
-        self.lj_label.configure(text=msg, text_color=MUTED if ok else "#ff5c5c")
-        if not ok:
+        lj_ok, msg = labjack_present()
+        self.lj_label.configure(text=msg, text_color=MUTED if lj_ok else "#ff5c5c")
+        if not lj_ok:
             if LJ_REQUIRED:
                 self.feedback.configure(text="Not started: LabJack not found (plug it in, press Reconnect)",
                                         text_color="#ff5c5c")
                 self.reset_button()
                 return
-            self.feedback.configure(text="Recording WITHOUT LabJack (LJ_REQUIRED = False)", text_color="#ffb347")
+            self.lj_label.configure(text="LabJack not found - recording ESP32 data only (no lj.bin)",
+                                    text_color="#ffb347")
 
         # run folder: <DATA_DIR>/<run name>_<month-day_hour-min-sec>
         stamp = datetime.now(ZoneInfo("America/Denver")).strftime("%m-%d_%H-%M-%S")
@@ -680,16 +713,24 @@ class App(ctk.CTk):
         self.writer = csv.writer(self.csv)
         self.writer.writerow(["esp_us_time", "type", "value"])
 
-        # LabJack streams in its own thread until daq.stop(); minutes=None = no time limit
-        self.daq.start(outdir=self.run_dir, minutes=None,
-                       meta={"pc_start_sent": t_sent, "run_name": self.run_name, "sweep": cfg})
-        # start the LabJack watchdog (runs every LJ_CHECK_MS for the whole recording)
-        self.lj_start_t = time.time()
-        self.lj_prev_scan = None
-        self.lj_scan_t = self.lj_start_t
         if self.daq_job:
             self.after_cancel(self.daq_job)
-        self.daq_job = self.after(LJ_CHECK_MS, self.check_daq)
+            self.daq_job = None
+        if lj_ok:
+            # LabJack streams in its own thread until daq.stop(); minutes=None = no time limit
+            self.daq.start(outdir=self.run_dir, minutes=None,
+                           meta={"pc_start_sent": t_sent, "run_name": self.run_name, "sweep": cfg})
+            # start the LabJack watchdog (runs every LJ_CHECK_MS for the whole recording)
+            self.lj_start_t = time.time()
+            self.lj_prev_scan = None
+            self.lj_scan_t = self.lj_start_t
+            self.daq_job = self.after(LJ_CHECK_MS, self.check_daq)
+        else:
+            # no LabJack: don't start the stream (it would only fail) and clear the previous run's
+            # status, so old errors and stale AIN values aren't shown for this run
+            self.daq.info = {}
+            self.daq.health = None
+            self.daq.last_scan = None
 
         print("run folder: ", self.run_dir)
         self.poll_serial()                   # start the 50 ms serial read loop
