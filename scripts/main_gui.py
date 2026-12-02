@@ -1,25 +1,41 @@
 # main graphical user interface using python (tkinter)
 # authors: Riley Pogue
 # last edited: 11/16/2026 (run folders, throttle control, auto sweep)
+#
+# What this program does:
+#   - finds the ESP32 over USB serial and sends it commands (SPEED, THROTTLE, START, STOP, MARK)
+#   - while recording, reads the ESP32's CSV lines ("time,type,value") into <run folder>/esp.csv
+#   - at the same time, streams the LabJack T7 (LJLogger in DAQ.py) into <run folder>/lj.bin + meta.json
+#   - optional auto sweep: holds each RPM setpoint with a slow controller on the servo angle,
+#     moves the throttle plate, waits until both are settled, then records a "dwell" window
+#   - "Analyze a run..." runs analyze_run.py on a finished run folder in the background
+#
+# Everything runs on the tkinter main thread using self.after(...) timers (no busy loops),
+# so every periodic function below re-schedules itself at the end.
 
-import customtkinter as ctk
-import serial
-from serial.tools import list_ports
+import customtkinter as ctk                    # nicer-looking tkinter widgets
+import serial                                  # pyserial: talk to the ESP32
+from serial.tools import list_ports            # list available COM / tty ports
 import os
 import csv
-import subprocess
+import subprocess                              # run analyze_run.py as a separate process
 import sys
-import threading
+import threading                               # wait for the analysis process without freezing the window
 import time
-from tkinter import filedialog
-from pathvalidate import validate_filename, ValidationError
+from collections import deque                  # short rolling history of RPM readings for the CKP check
+from tkinter import filedialog                 # folder pickers for analysis
+from pathvalidate import validate_filename, ValidationError   # check the run name is a legal folder name
 from datetime import datetime
 from zoneinfo import ZoneInfo
-from DAQ import LJLogger
+from DAQ import LJLogger                       # our LabJack streaming class (DAQ.py)
+try:
+    from labjack import ljm                    # only used for the quick "is a LabJack plugged in?" check
+except ImportError:
+    ljm = None                                 # check is skipped if the library isn't importable
 
-BAUD_RATE = 115200
-ESP_VIDS = {0x10C4, 0x1A86, 0x0403, 0x303A}   # CP210x, CH340/CH343, FTDI, Espressif native USB
-DATA_DIR = "../data"
+BAUD_RATE = 115200                             # must match Serial.begin() in the ESP32 firmware
+ESP_VIDS = {0x10C4, 0x1A86, 0x0403, 0x303A}   # USB vendor IDs: CP210x, CH340/CH343, FTDI, Espressif native USB
+DATA_DIR = "../data"                           # run folders are created in here (relative to where the script is started)
 
 # ---- sweep / RPM-hold tuning (adjust on the bench) ----
 RPM_TOL = 40            # rpm band that counts as "at speed"
@@ -31,7 +47,23 @@ RPM_KI = 0.01           # servo degrees per (rpm error * second). Lower if RPM o
 RPM_SLEW = 10.0         # max servo degrees per second
 ANGLE_MAX = 180.0       # LOWER THIS to the highest servo angle that is safe for the engine/dyno
 RPM_ABORT_MARGIN = 1.25 # abort the sweep if RPM exceeds 125% of the highest setpoint
+NO_RPM_ABORT_S = 5.0    # abort the sweep if RPM is missing OR 0 for this long (CKP unplugged, engine stalled)
 
+# ---- CKP signal health check (live readout) ----
+# The ESP32 prints "RPM,0" every 100 ms when no teeth arrive, and a floating/noisy input
+# produces nonsense RPM values, so "an RPM line arrived" does NOT mean the signal is good.
+CKP_WINDOW_S = 1.0          # judge the signal on the RPM readings from the last second
+RPM_MAX_PLAUSIBLE = 16000   # CBR600RR redline is ~15k; anything above this is noise
+RPM_MAX_SPREAD = 0.20       # (max - min) / median above this within the window = jumping around = noise
+
+# ---- LabJack watchdog ----
+LJ_REQUIRED = True      # True: refuse to start / stop the recording if the LabJack is missing or stops streaming.
+                        # Set False to allow ESP-only runs (e.g. RPM debugging); it then only warns.
+LJ_START_GRACE_S = 3.0  # time allowed after START for the LabJack stream to deliver its first scans
+LJ_STALL_S = 2.0        # no new LabJack scan for this long while recording = stream died
+LJ_CHECK_MS = 500       # how often the watchdog runs while recording
+
+# ---- layout / look ----
 SWEEP_TOP_GAP = 90   # empty space above the "Auto sweep" section: raise to push it farther down the page
 FONT_SIZE = 18       # text size everywhere (customtkinter default is 13). Changes text only, not widget sizes.
 UI_SCALE = 1.25   # scales text AND widget sizes together: 1.0 = original, 1.5 = much bigger
@@ -51,11 +83,13 @@ PANEL_BG = "#2B3F63"      # lighter shade of the school blue
 FIELD_BG = "#17233A"
 MUTED = SILVER
 
+# button color sets: (background, hover, text)
 START_FG, START_HOVER, START_TEXT = ACCENT, ACCENT_HOVER, WHITE
 STOP_FG, STOP_HOVER, STOP_TEXT = WHITE, "#D9DCE1", DARK_BLUE
 ANALYZE_FG, ANALYZE_HOVER = SILVER, "#6B6E74"   # analyze button: school silver, darker on hover
 
 # default widget colors (applied to every widget created after this point)
+# customtkinter colors are [light mode, dark mode] pairs, so we give the same color twice
 _theme = ctk.ThemeManager.theme
 _theme["CTkButton"].update(fg_color=[ACCENT, ACCENT], hover_color=[ACCENT_HOVER, ACCENT_HOVER],
                            text_color=[WHITE, WHITE])
@@ -67,28 +101,34 @@ _theme["CTkSwitch"].update(progress_color=[ACCENT, ACCENT], button_color=[WHITE,
 _theme["CTkLabel"].update(text_color=[WHITE, WHITE])
 if "CTkFont" in _theme:
     _theme["CTkFont"]["size"] = FONT_SIZE   # default font for every widget that does not set its own
+
 # LUT values for pressure transducer: voltage vs kPa
+# 0.5 V = 0 kPa, 4.5 V = 1379 kPa (200 psi), linear in between. Not used in this file yet
+# (analyze_run.py does the conversion); could be used with numpy.interp for a live kPa readout.
 PRESSURE_VOLTAGES = [0.5, 0.629, 0.758, 0.887, 1.016, 1.145, 1.274, 1.403, 1.532, 1.661, 1.790, 1.919, 2.048, 2.177, 2.306, 2.435, 2.564, 2.693, 2.822, 2.951, 3.080, 3.209, 3.338, 3.467, 3.596, 3.725, 3.854, 3.983, 4.112, 4.241, 4.370, 4.50]
 PRESSURE_VALUES = [0.0, 44.5, 89.0, 133.5, 177.9, 222.4, 266.9, 311.4, 355.9, 400.4, 444.8, 489.3, 533.8, 578.3, 622.8, 667.3, 711.7, 756.2, 800.7, 845.2, 889.7, 934.2, 978.6, 1023.1, 1067.6, 1112.1, 1156.6, 1201.1, 1245.5, 1290.0, 1334.5, 1379.0]
 
+# text shown for each RPM_FLAG code the ESP32 can send (see update_live).
+# NOTE: the current firmware does not send RPM_FLAG or RPM_REJECTS lines yet, so the
+# warning in update_live never appears until the firmware is updated to emit them.
 RPM_FLAG_TEXT = {1: "Uneven teeth / noise", 2 : "over-spped / noise"}
 
 
 def parse_list(text):
     """'1500,2000,2500' or '1000:3000:500' (start:stop:step, inclusive) -> list of floats."""
     out = []
-    for part in text.replace(" ", "").split(","):
-        if not part:
+    for part in text.replace(" ", "").split(","):   # remove spaces, then split on commas
+        if not part:                                 # skip empty pieces like "1000,,2000"
             continue
-        if ":" in part:
+        if ":" in part:                              # range form start:stop:step
             a, b, s = (float(x) for x in part.split(":"))
             if s <= 0:
                 raise ValueError("range step must be > 0")
             v = a
-            while v <= b + 1e-9:
+            while v <= b + 1e-9:                     # small tolerance so float rounding doesn't drop the last point
                 out.append(v)
                 v += s
-        else:
+        else:                                        # single number
             out.append(float(part))
     return out
 
@@ -96,19 +136,22 @@ def parse_list(text):
 def open_esp32(baud=115200, probe_s=4.0):
     """Find the ESP32 on any serial port (/dev/ttyUSB*, COM*, ...). Opening the port resets the
     ESP32, so we look for the "# READY" line its firmware prints at boot. Returns an open Serial or None."""
+    # try ports whose USB chip looks like an ESP32 first (False sorts before True)
     ports = sorted(list_ports.comports(), key=lambda p: p.vid not in ESP_VIDS)  # likely ESP32s first
     fallback = None
     for p in ports:
         try:
             s = serial.Serial(p.device, baud, timeout=0.2, write_timeout=1)
-        except (serial.SerialException, OSError):
+        except (serial.SerialException, OSError):    # port busy or not openable: try the next one
             continue
+        # read lines for up to probe_s seconds, waiting for the firmware's boot message
         t0 = time.time()
         while time.time() - t0 < probe_s:
             if s.readline().decode("utf-8", errors="replace").startswith("# READY"):
                 s.timeout = 1
                 return s
         s.close()
+        # remember the first ESP-looking port in case no board prints READY
         if fallback is None and p.vid in ESP_VIDS:
             fallback = p.device
     if fallback:                       # board did not announce itself (e.g. no auto-reset): trust the USB chip ID
@@ -121,6 +164,20 @@ def open_esp32(baud=115200, probe_s=4.0):
     return None
 
 
+def labjack_present():
+    """Quick check that a LabJack T7 can be opened. Returns (ok, message).
+    Opens and immediately closes the device, so only call it while NOT streaming."""
+    if ljm is None:
+        return True, "LabJack check skipped (labjack-ljm not importable)"
+    try:
+        h = ljm.openS("T7", "ANY", "ANY")
+        serial_no = ljm.getHandleInfo(h)[2]   # (deviceType, connectionType, serialNumber, ...)
+        ljm.close(h)
+        return True, f"LabJack T7 connected (SN {serial_no})"
+    except Exception as e:                     # ljm.LJMError when nothing is found / device busy
+        return False, f"LabJack not found: {e}"
+
+
 class App(ctk.CTk):
     def __init__(self):
         super().__init__() # call __init__ method from original CTkinter class
@@ -128,60 +185,72 @@ class App(ctk.CTk):
         self.geometry("1000x780")
         self.title("Flowbench")
         self.configure(fg_color=DARK_BLUE)
-        self.is_running = False
-        self.ser = None
-        self.job = None
-        self.csv = None
-        self.writer = None
-        self.run_name = None
-        self.run_dir = None
+
+        # ---- program state ----
+        self.is_running = False     # True while recording (between START and STOP)
+        self.ser = None             # open serial connection to the ESP32
+        self.job = None             # id of the scheduled poll_serial timer (so it can be cancelled)
+        self.csv = None             # open esp.csv file while recording
+        self.writer = None          # csv.writer for esp.csv
+        self.run_name = None        # name typed in the "Run name" box
+        self.run_dir = None         # folder for the current/last run
         self.angle = 0.0            # last servo angle we commanded
         self.latest = {}            # newest value per log type from the ESP32
         self.latest_t = {}          # PC time each of those arrived
-        self.sweep = None
-        self.sweep_job = None
-        self.steps_file = None
+        self.rpm_hist = deque(maxlen=500)   # (pc_time, rpm) for recent RPM lines, for the CKP health check
+        self.sweep = None           # dict with the sweep's state while a sweep runs, else None
+        self.sweep_job = None       # id of the scheduled sweep_tick timer
+        self.steps_file = None      # open steps.csv (one row per sweep step)
         self.steps_writer = None
         self.tare_dir = None        # last tare folder picked, offered again next time
         self.analysis = None        # background analysis in progress
+        self.daq_job = None         # id of the scheduled check_daq watchdog timer
+        self.lj_start_t = 0.0       # PC time the LabJack stream was started
+        self.lj_prev_scan = None    # last LabJack scan the watchdog saw (to detect a frozen stream)
+        self.lj_scan_t = 0.0        # PC time that scan last changed
 
-        self.daq = LJLogger(fs=15000)
+        self.daq = LJLogger(fs=15000)   # LabJack streamer, 15 kHz scan rate
 
-        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.protocol("WM_DELETE_WINDOW", self.on_close)   # clicking X runs on_close (stops motor, closes files)
         self.grid_columnconfigure(0, weight=1)
-        self.grid_rowconfigure(1, weight=1)
+        self.grid_rowconfigure(1, weight=1)                 # body row stretches with the window
 
-        # header
+        # ================= header =================
         header = ctk.CTkFrame(self, height=80, corner_radius=0, fg_color=HEADER_BG)
         header.grid(row=0, column=0, sticky="ew")
         ctk.CTkFrame(header, height=4, corner_radius=0, fg_color=ACCENT).pack(side="bottom", fill="x")  # red accent line
         ctk.CTkLabel(header, text="Flowbench", font=ctk.CTkFont(size=FONT_SIZE + 14, weight="bold"),).pack(side="left", padx=(30, 12), pady=20)
         # ctk.CTkLabel(header, text="Super Suck Time!!", text_color=MUTED,).pack(side="left", pady=(8, 0))
 
-        # body
+        # ================= body: two equal-width panels =================
         body = ctk.CTkFrame(self, fg_color="transparent")
         body.grid(row=1, column=0, sticky="nsew", padx=30, pady=30)
-        body.grid_columnconfigure((0, 1), weight=1, uniform="panels")
+        body.grid_columnconfigure((0, 1), weight=1, uniform="panels")   # uniform = both columns same width
         body.grid_rowconfigure(0, weight=1)
 
-        # left panel: manual controls + sweep
+        # ---------- left panel: manual controls + sweep ----------
         # scrollable, so nothing is cut off on a short screen when the UI is scaled up
+        # (falls back to a plain frame on old customtkinter versions without CTkScrollableFrame)
         left = getattr(ctk, "CTkScrollableFrame", ctk.CTkFrame)(body, corner_radius=16, fg_color=PANEL_BG)
         left.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
 
+        # manual servo angle (Predator throttle -> engine speed). Enter key or Send button.
         self.entry = ctk.CTkEntry(left, height=45, corner_radius=10, placeholder_text="Servo angle 0-180 (manual)")
         self.entry.pack(fill="x", padx=24, pady=(16, 10))
         self.entry.bind("<Return>", lambda event: self.send_value())
         ctk.CTkButton(left, text="Send", width=100, height=36, command=self.send_value).pack(anchor="e", padx=24)
 
+        # manual Bosch throttle plate position, 0-100 %
         self.thr_entry = ctk.CTkEntry(left, height=45, corner_radius=10, placeholder_text="Throttle plate 0-100 % (manual)")
         self.thr_entry.pack(fill="x", padx=24, pady=(14, 10))
         self.thr_entry.bind("<Return>", lambda event: self.send_throttle())
         ctk.CTkButton(left, text="Send", width=100, height=36, command=self.send_throttle).pack(anchor="e", padx=24)
 
+        # status / error text for the manual controls (also shows '#' lines from the ESP32)
         self.feedback = ctk.CTkLabel(left, text="", text_color=MUTED, wraplength=380, justify="left")
         self.feedback.pack(anchor="w", padx=24, pady=(12, 0))
 
+        # auto sweep settings (only used if the switch is on when START is pressed)
         ctk.CTkLabel(left, text="Auto sweep", font=ctk.CTkFont(size=FONT_SIZE + 4, weight="bold")).pack(anchor="w", padx=24, pady=(SWEEP_TOP_GAP, 4))
         self.sweep_switch = ctk.CTkSwitch(left, text="Run sweep when START is pressed",
                                           switch_width=72, switch_height=36)   # default is 36 x 18
@@ -197,10 +266,11 @@ class App(ctk.CTk):
         self.sweep_status = ctk.CTkLabel(left, text="", text_color=MUTED, wraplength=380, justify="left")
         self.sweep_status.pack(anchor="w", padx=24, pady=(6, 0))
 
-        # right panel: file name + start/stop
+        # ---------- right panel: file name + start/stop ----------
         right = ctk.CTkFrame(body, corner_radius=16, fg_color=PANEL_BG)
         right.grid(row=0, column=1, sticky="nsew", padx=(10, 0))
 
+        # run name -> folder name (checked by send_name)
         self.name_entry = ctk.CTkEntry(right, height=45, corner_radius=10, placeholder_text="Run name (a folder is made per run)")
         self.name_entry.pack(fill="x", padx=24, pady=(16, 10))
         self.name_entry.bind("<Return>", lambda event: self.send_name())
@@ -212,10 +282,18 @@ class App(ctk.CTk):
         self.live_label = ctk.CTkLabel(right, text="", text_color=MUTED, justify="left", anchor="w")
         self.live_label.pack(anchor="w", padx=24, pady=(12, 0))
 
+        # CKP signal health line (OK / no RPM / warning), filled in by update_live
         self.signal_label = ctk.CTkLabel(right, text="", justify="left", anchor="w")
         self.signal_label.pack(anchor="w", padx=24, pady=(6, 0))
 
-        ctk.CTkButton(right, text="Reconnect ESP32", height=36, fg_color="transparent", border_width=2,
+        # LabJack status line: checked at startup / Reconnect, then by the watchdog while recording.
+        # Separate from self.feedback so ESP32 '#' messages can't overwrite a LabJack error.
+        self.lj_label = ctk.CTkLabel(right, text="LabJack: not checked yet", text_color=MUTED,
+                                     wraplength=380, justify="left", anchor="w")
+        self.lj_label.pack(anchor="w", padx=24, pady=(6, 0))
+
+        # outlined button: re-run the port search (e.g. after unplugging the ESP32) and re-check the LabJack
+        ctk.CTkButton(right, text="Reconnect ESP32 / LabJack", height=36, fg_color="transparent", border_width=2,
                       border_color=SILVER, hover_color=FIELD_BG, command=self.connect_serial).pack(fill="x", padx=24, pady=(10, 0))
 
         self.analyze_button = ctk.CTkButton(right, text="Analyze a run...", height=50, fg_color=ANALYZE_FG,
@@ -223,19 +301,24 @@ class App(ctk.CTk):
                                             font=ctk.CTkFont(size=FONT_SIZE + 2, weight="bold"), command=self.analyze_run)
         self.analyze_button.pack(fill="x", padx=24, pady=(6, 14))
 
+        # one button that flips between START and STOP (toggle_state)
         self.toggle_button = ctk.CTkButton(right, width=300, height=50, fg_color=START_FG, hover_color=START_HOVER, text="START",
                                            font=ctk.CTkFont(size=FONT_SIZE + 4, weight="bold"), command=self.toggle_state)
         self.toggle_button.pack(expand=True, fill="x", padx=24)
 
-        self.toggle_button.configure(state="disabled")
+        self.toggle_button.configure(state="disabled")   # enabled once the ESP32 is found
+        # F11 toggles fullscreen, Escape leaves it
         self.bind("<F11>", lambda e: self.attributes("-fullscreen", not self.attributes("-fullscreen")))
         self.bind("<Escape>", lambda e: self.attributes("-fullscreen", False))
-        self.poll_status()
-        self.update_live()
+
+        # start the repeating timers
+        self.poll_status()   # every 100 ms: show '#' messages while idle
+        self.update_live()   # every 500 ms: refresh the live readout
         self.after(200, self.maximize)
         self.after(500, self.connect_serial)   # after the window is up, so the port search doesn't freeze an empty screen
 
     def maximize(self):
+        """Maximize the window; the right call depends on the operating system."""
         try:
             if sys.platform.startswith("win"):
                 self.state("zoomed")                 # Windows
@@ -245,9 +328,10 @@ class App(ctk.CTk):
             self.attributes("-fullscreen", True)     # fallback, e.g. some Wayland setups
 
     def connect_serial(self):
-        if self.is_running:
+        """(Re)connect to the ESP32. Blocks the window for a few seconds while ports are probed."""
+        if self.is_running:      # never swap ports in the middle of a recording
             return
-        if self.ser:
+        if self.ser:             # close any old connection first
             try:
                 self.ser.close()
             except Exception:
@@ -255,13 +339,23 @@ class App(ctk.CTk):
             self.ser = None
         self.toggle_button.configure(state="disabled")
         self.feedback.configure(text="Searching for ESP32...", text_color=MUTED)
-        self.update_idletasks()
+        self.update_idletasks()  # draw the message now, before the blocking search starts
         self.ser = open_esp32(BAUD_RATE)
         if self.ser:
             self.feedback.configure(text=f"ESP32 connected on {self.ser.port}", text_color=MUTED)
             self.toggle_button.configure(state="normal")
         else:
-            self.feedback.configure(text="ESP32 not found - plug it in and press Reconnect ESP32", text_color="#ff5c5c")
+            self.feedback.configure(text="ESP32 not found - plug it in and press Reconnect", text_color="#ff5c5c")
+        self.check_labjack()
+
+    def check_labjack(self):
+        """Update the LabJack status line. Returns True if a LabJack was found.
+        Skipped while recording, because the stream already has the device open."""
+        if self.is_running:
+            return True
+        ok, msg = labjack_present()
+        self.lj_label.configure(text=msg, text_color=MUTED if ok else "#ff5c5c")
+        return ok
 
     def update_live(self):
         """Twice a second, show the newest values received. '--' means nothing arrived recently."""
@@ -269,40 +363,68 @@ class App(ctk.CTk):
             self.live_label.configure(text="Live readings appear here while recording", text_color=MUTED)
             self.signal_label.configure(text="")
         else:
+            # format one value, or '--' if it is older than max_age seconds
             def show(key, max_age, fmt):
                 v = self.fresh(key, max_age)
                 return "--" if v is None else fmt.format(v)
-            pos = self.fresh("pos", 1.0)
+            pos = self.fresh("pos", 1.0)      # throttle plate position 0..1 (only sent while throttle control is on)
             lines = [
                 "RPM:  " + show("RPM", 1.5, "{:.0f}"),
                 "Throttle plate:  " + ("--" if pos is None else f"{pos * 100:.0f} %"),
-                "Ambient temp:  " + show("amb_T", 12.0, "{:.1f} C"),
-                "Ambient pressure:  " + show("amb_P", 12.0, "{:.2f} kPa"),
+                "Ambient temp:  " + show("amb_T", 12.0, "{:.1f} C"),       # ESP sends ambient every 10 s,
+                "Ambient pressure:  " + show("amb_P", 12.0, "{:.2f} kPa"), # so allow 12 s before showing '--'
             ]
+            # newest single LabJack scan (raw volts, AIN0-AIN3)
             ls = self.daq.last_scan
             if ls is not None:
                 lines += [f"AIN{i}:  {ls[i]:.3f} V" for i in range(4)]
+            # turn the readout orange if the ambient sensor stopped reporting
             missing = self.fresh("amb_T", 12.0) is None or self.fresh("amb_P", 12.0) is None
             self.live_label.configure(text="\n".join(lines), text_color="#ffb347" if missing else WHITE)
-            flag = self.fresh("RPM_FLAG", 2.0)
+
+            # CKP signal health, in priority order:
+            #   1. warning flag sent by the ESP32 (future firmware)
+            #   2. no RPM lines at all            -> ESP32 not logging
+            #   3. only zeros                     -> no teeth arriving (unplugged / engine stopped)
+            #   4. impossible or jumping values   -> noise
+            #   5. otherwise                      -> OK
+            text, color = self.ckp_status()
+            self.signal_label.configure(text=text, text_color=color)
+        self.after(500, self.update_live)   # run again in 500 ms
+
+    def ckp_status(self):
+        """Judge the crank signal from the last CKP_WINDOW_S seconds of RPM readings. Returns (text, color)."""
+        flag = self.fresh("RPM_FLAG", 2.0)
+        if flag is not None:
             rejrate = self.fresh("RPM_REJECTS", 2.0)
-            rpm_ok = self.fresh("RPM", 1.5) is not None
-            if flag is not None:
-                reason = RPM_FLAG_TEXT.get(int(flag), f"code {int(flag)}")
-                extra = "" if rejrate is None else f"  ({rejrate:.0f}/s)"
-                self.signal_label.configure(text=f"⚠ CKP signal: {reason}{extra}", text_color="#ff5c5c")
-            elif rpm_ok:
-                self.signal_label.configure(text="CKP signal: OK", text_color="#7CCB7C")
-            else:
-                self.signal_label.configure(text="CKP signal: no RPM", text_color=MUTED)
-        self.after(500, self.update_live)
+            reason = RPM_FLAG_TEXT.get(int(flag), f"code {int(flag)}")
+            extra = "" if rejrate is None else f"  ({rejrate:.0f}/s)"
+            return f"⚠ CKP signal: {reason}{extra}", "#ff5c5c"
+
+        cutoff = time.time() - CKP_WINDOW_S
+        recent = [r for t, r in self.rpm_hist if t >= cutoff]
+        if not recent:
+            return "CKP signal: no RPM data from ESP32", MUTED
+        nonzero = sorted(r for r in recent if r > 0)
+        if not nonzero:
+            return "CKP signal: none (0 RPM - sensor unplugged or crank stopped)", "#ffb347"
+        if len(nonzero) < len(recent):
+            return "⚠ CKP signal: dropping out (mix of 0 and nonzero RPM)", "#ff5c5c"
+        if nonzero[-1] > RPM_MAX_PLAUSIBLE:
+            return f"⚠ CKP signal: noise ({nonzero[-1]:.0f} RPM is impossible)", "#ff5c5c"
+        median = nonzero[len(nonzero) // 2]
+        spread = (nonzero[-1] - nonzero[0]) / median
+        if len(nonzero) >= 3 and spread > RPM_MAX_SPREAD:
+            return f"⚠ CKP signal: noisy (RPM {nonzero[0]:.0f}-{nonzero[-1]:.0f} within {CKP_WINDOW_S:g} s)", "#ff5c5c"
+        return f"CKP signal: OK ({median:.0f} RPM)", "#7CCB7C"
 
     # ---------------- serial helpers ----------------
     def send(self, text):
+        """Send one command line to the ESP32. Returns False if not connected or the write failed."""
         try:
             self.ser.write((text + "\n").encode())
             return True
-        except (serial.SerialException, AttributeError, OSError) as e:
+        except (serial.SerialException, AttributeError, OSError) as e:   # AttributeError: self.ser is None
             print(f"Send failed ({text}): {e}")
             return False
 
@@ -315,6 +437,8 @@ class App(ctk.CTk):
 
     def poll_status(self):
         """While not recording, show '#' status lines from the ESP32 (calibration results, errors)."""
+        # skip while recording (poll_serial reads the port then) and while finish_recording
+        # is still draining the last lines into esp.csv (self.csv not closed yet)
         if self.ser and not self.is_running and self.csv is None:
             try:
                 while self.ser.in_waiting > 0:
@@ -327,27 +451,35 @@ class App(ctk.CTk):
         self.after(100, self.poll_status)
 
     def drain_serial(self):
+        """Read every line waiting on the serial port.
+        '#' lines are status messages; 'time,type,value' lines are data (written to esp.csv
+        and stored in self.latest for the live readout and the sweep controller)."""
         while self.ser.in_waiting > 0:
             line = self.ser.readline().decode("utf-8", errors="replace").strip()
             if line.startswith("#"):
                 print(line)
                 self.feedback.configure(text=line[1:].strip(), text_color=MUTED)
+                # a throttle fault on the ESP32 means the plate is no longer controlled: stop the sweep
                 if "FAULT" in line and self.sweep is not None:
                     self.stop_sweep("Aborted: throttle fault", stop_recording=True)
                 continue
             parts = line.split(",")
-            if len(parts) == 3:
+            if len(parts) == 3:              # ignore partial / garbled lines
                 if self.writer:
                     self.writer.writerow(parts)
                 try:
-                    self.latest[parts[1]] = float(parts[2])
-                    self.latest_t[parts[1]] = time.time()
+                    now = time.time()
+                    self.latest[parts[1]] = float(parts[2])   # e.g. latest["RPM"] = 1800.0
+                    self.latest_t[parts[1]] = now
+                    if parts[1] == "RPM":
+                        self.rpm_hist.append((now, float(parts[2])))
                 except ValueError:
                     pass
         if self.csv:
-            self.csv.flush()
+            self.csv.flush()                 # so data is on disk even if the program crashes
 
     def poll_serial(self):
+        """Every 50 ms while recording: read the ESP32. If the port dies, stop everything safely."""
         if not self.is_running:
             return
         try:
@@ -364,6 +496,7 @@ class App(ctk.CTk):
 
     # ---------------- start / stop ----------------
     def toggle_state(self):
+        """START/STOP button handler (also called by stop_sweep to end a recording)."""
         self.is_running = not self.is_running
         if self.is_running:
             self.toggle_button.configure(text="STOP", fg_color=STOP_FG, hover_color=STOP_HOVER, text_color=STOP_TEXT)
@@ -373,6 +506,8 @@ class App(ctk.CTk):
             self.end_recording()
 
     def start_recording(self):
+        """Make the run folder, tell the ESP32 to START, open esp.csv, start the LabJack, and
+        optionally start the sweep."""
         if not self.ser:
             self.feedback.configure(text="ESP32 not connected", text_color="#ff5c5c")
             self.reset_button()
@@ -387,15 +522,29 @@ class App(ctk.CTk):
                 self.reset_button()
                 return
 
+        # check the LabJack BEFORE sending START, so a missing LabJack is caught immediately
+        # (is_running is already True here, so call labjack_present() directly)
+        ok, msg = labjack_present()
+        self.lj_label.configure(text=msg, text_color=MUTED if ok else "#ff5c5c")
+        if not ok:
+            if LJ_REQUIRED:
+                self.feedback.configure(text="Not started: LabJack not found (plug it in, press Reconnect)",
+                                        text_color="#ff5c5c")
+                self.reset_button()
+                return
+            self.feedback.configure(text="Recording WITHOUT LabJack (LJ_REQUIRED = False)", text_color="#ffb347")
+
+        # run folder: <DATA_DIR>/<run name>_<month-day_hour-min-sec>
         stamp = datetime.now(ZoneInfo("America/Denver")).strftime("%m-%d_%H-%M-%S")
         self.run_dir = os.path.join(DATA_DIR, f"{self.run_name or 'run'}_{stamp}")
         os.makedirs(self.run_dir, exist_ok=True)
-        self.latest.clear()
+        self.latest.clear()                  # forget values from the previous run
         self.latest_t.clear()
+        self.rpm_hist.clear()
 
         try:
-            self.ser.reset_input_buffer()
-            t_sent = time.time()
+            self.ser.reset_input_buffer()    # throw away anything old sitting in the serial buffer
+            t_sent = time.time()             # PC time START was sent (stored in meta.json to line up ESP and LabJack data)
             self.ser.write(b"START\n")
         except (serial.SerialException, AttributeError, OSError) as e:
             print(f"ERROR: Could not write to the ESP32: {e}")
@@ -406,34 +555,83 @@ class App(ctk.CTk):
         self.writer = csv.writer(self.csv)
         self.writer.writerow(["esp_us_time", "type", "value"])
 
+        # LabJack streams in its own thread until daq.stop(); minutes=None = no time limit
         self.daq.start(outdir=self.run_dir, minutes=None,
                        meta={"pc_start_sent": t_sent, "run_name": self.run_name, "sweep": cfg})
-        self.after(1500, self.check_daq)
+        # start the LabJack watchdog (runs every LJ_CHECK_MS for the whole recording)
+        self.lj_start_t = time.time()
+        self.lj_prev_scan = None
+        self.lj_scan_t = self.lj_start_t
+        if self.daq_job:
+            self.after_cancel(self.daq_job)
+        self.daq_job = self.after(LJ_CHECK_MS, self.check_daq)
 
         print("run folder: ", self.run_dir)
-        self.poll_serial()
+        self.poll_serial()                   # start the 50 ms serial read loop
         if cfg:
             self.begin_sweep(cfg)
 
     def check_daq(self):
+        """LabJack watchdog, every LJ_CHECK_MS while recording. Catches:
+          - an error reported by LJLogger (e.g. device not found, stream error)
+          - the stream thread no longer running
+          - no new scans for LJ_STALL_S (e.g. USB unplugged mid-run)
+        With LJ_REQUIRED the recording is stopped; otherwise it only warns."""
+        self.daq_job = None
+        if not self.is_running:
+            return
+        now = time.time()
+        problem = None
+
         errs = self.daq.info.get("errors")
-        if self.is_running and errs:
-            self.feedback.configure(text=errs[-1], text_color="#ff5c5c")
+        if errs:
+            problem = f"LabJack error: {errs[-1]}"
+        else:
+            # has a new scan arrived since the last check? (LJLogger replaces last_scan with each new read)
+            scan = self.daq.last_scan
+            if scan is not None and scan is not self.lj_prev_scan:
+                self.lj_prev_scan = scan
+                self.lj_scan_t = now
+            if now - self.lj_start_t > LJ_START_GRACE_S:      # give the stream time to start first
+                if not self.daq.running:
+                    problem = "LabJack stream stopped"
+                elif self.lj_prev_scan is None:
+                    problem = "LabJack started but sent no data"
+                elif now - self.lj_scan_t > LJ_STALL_S:
+                    problem = f"LabJack stream frozen (no new data for {now - self.lj_scan_t:.1f} s)"
+
+        if problem is None:
+            self.lj_label.configure(text="LabJack: streaming", text_color="#7CCB7C")
+        elif LJ_REQUIRED:
+            self.lj_label.configure(text=f"{problem} - recording stopped", text_color="#ff5c5c")
+            self.stop_sweep("Aborted: LabJack problem")
+            self.toggle_state()                               # same as pressing STOP
+            self.feedback.configure(text=problem, text_color="#ff5c5c")
+            return
+        else:
+            self.lj_label.configure(text=f"{problem} (still recording ESP32 data)", text_color="#ffb347")
+
+        self.daq_job = self.after(LJ_CHECK_MS, self.check_daq)
 
     def end_recording(self):
-        if self.job:
+        """Stop the sweep, tell the ESP32 to STOP, stop the LabJack. Files close in finish_recording."""
+        if self.job:                         # stop the serial read loop
             self.after_cancel(self.job)
             self.job = None
-        self.stop_sweep("Sweep stopped")
+        if self.daq_job:                     # stop the LabJack watchdog
+            self.after_cancel(self.daq_job)
+            self.daq_job = None
+        self.stop_sweep("Sweep stopped")     # also returns servo (and throttle, if used) to 0
         self.send("STOP")
-        self.toggle_button.configure(state="disabled")
-        self.after(200, self.finish_recording)
+        self.toggle_button.configure(state="disabled")   # until finish_recording is done
+        self.after(200, self.finish_recording)           # give the ESP32 200 ms to send its last lines
         self.daq.stop()
         errs = self.daq.info.get("errors")
         if errs:
             self.feedback.configure(text=errs[-1], text_color="#ff5c5c")
 
     def finish_recording(self):
+        """Read the last ESP32 lines into esp.csv and close it."""
         if self.csv:
             try:
                 self.drain_serial()
@@ -446,14 +644,23 @@ class App(ctk.CTk):
         self.toggle_button.configure(state="normal")
 
     # ---------------- sweep ----------------
+    # How a sweep works:
+    #   steps = every (rpm, throttle) pair. For each step:
+    #     "settle" phase: move the throttle plate, adjust the servo until RPM and plate position
+    #                     stay inside RPM_TOL / THR_TOL for SETTLE_S seconds (or STEP_TIMEOUT_S passes)
+    #     "dwell" phase:  send "MARK n" so the data can be cut later, hold for dwell_s seconds,
+    #                     then send "MARK 0" and go to the next step
+    #   Each step also gets a row in steps.csv. sweep_tick runs every TICK_MS and does all of this.
+
     def read_sweep_settings(self):
+        """Read and check the sweep boxes. Raises ValueError with a readable message if something is wrong."""
         rpms = parse_list(self.rpm_list_entry.get())
         if not rpms:
             raise ValueError("enter at least one RPM setpoint")
         if min(rpms) <= 0:
             raise ValueError("RPM setpoints must be > 0")
         thr_txt = self.thr_list_entry.get().strip()
-        thrs = parse_list(thr_txt) if thr_txt else [None]
+        thrs = parse_list(thr_txt) if thr_txt else [None]   # None = don't command the plate (cable/manual)
         if any(t is not None and not 0 <= t <= 100 for t in thrs):
             raise ValueError("throttle must be 0-100 %")
         dwell_txt = self.dwell_entry.get().strip()
@@ -463,6 +670,7 @@ class App(ctk.CTk):
         return {"rpms": rpms, "throttles": thrs, "dwell_s": dwell}
 
     def begin_sweep(self, cfg):
+        """Build the step list, open steps.csv, and start the sweep_tick timer."""
         steps = []
         for i, rpm in enumerate(cfg["rpms"]):
             thrs = cfg["throttles"] if i % 2 == 0 else cfg["throttles"][::-1]  # serpentine: less plate travel
@@ -472,14 +680,15 @@ class App(ctk.CTk):
         self.steps_writer = csv.writer(self.steps_file)
         self.steps_writer.writerow(["step", "rpm_target", "throttle_pct", "settled", "pc_time_mark", "rpm_at_mark", "pos_at_mark"])
         self.sweep = {
-            "cfg": cfg, "steps": steps, "i": -1, "phase": "settle",
-            "angle": self.angle, "last_tick": time.time(),
+            "cfg": cfg, "steps": steps, "i": -1, "phase": "settle",   # i = -1 so next_step() moves to step 0
+            "angle": self.angle, "last_tick": time.time(),           # start the RPM controller from the current servo angle
             "abort_rpm": max(cfg["rpms"]) * RPM_ABORT_MARGIN,
         }
         self.next_step()
         self.sweep_job = self.after(TICK_MS, self.sweep_tick)
 
     def next_step(self):
+        """Move to the next step. Returns False (and ends the sweep + recording) when all steps are done."""
         s = self.sweep
         s["i"] += 1
         if s["i"] >= len(s["steps"]):
@@ -487,8 +696,8 @@ class App(ctk.CTk):
             return False
         rpm, thr = s["steps"][s["i"]]
         s["phase"] = "settle"
-        s["t_step"] = time.time()
-        s["t_ok"] = None
+        s["t_step"] = time.time()            # when this step started (for timeouts)
+        s["t_ok"] = None                     # when RPM/plate first came inside the bands
         if thr is not None:
             self.send(f"THROTTLE {thr:g}")
         thr_txt = "manual" if thr is None else f"{thr:g} %"
@@ -497,25 +706,32 @@ class App(ctk.CTk):
         return True
 
     def set_angle(self, angle):
+        """Command the Predator throttle servo and remember the angle."""
         self.angle = angle
         self.send(f"SPEED {angle:.1f}")
 
     def sweep_tick(self):
+        """Runs every TICK_MS during a sweep: safety checks, RPM hold, and the settle/dwell state machine."""
         s = self.sweep
         if s is None or not self.is_running:
             return
         now = time.time()
-        dt = now - s["last_tick"]
+        dt = now - s["last_tick"]            # actual time since the last tick (timers are not exact)
         s["last_tick"] = now
         rpm_target, thr = s["steps"][s["i"]]
-        rpm = self.fresh("RPM", 1.5)
+        rpm = self.fresh("RPM", 1.5)         # None if no RPM line in the last 1.5 s
 
         # safety checks
         if rpm is not None and rpm > s["abort_rpm"]:
             self.stop_sweep(f"Aborted: RPM {rpm:.0f} above limit", stop_recording=True)
             return
-        if rpm is None and now - s["t_step"] > 5:
-            self.stop_sweep("Aborted: no RPM data from ESP32", stop_recording=True)
+        # missing OR zero RPM: without this, a stopped/unplugged CKP (ESP sends "RPM,0") would make the
+        # RPM controller keep opening the servo toward ANGLE_MAX. Timer restarts whenever RPM is > 0.
+        if rpm is not None and rpm > 0:
+            s["t_rpm_ok"] = now
+        if now - s.get("t_rpm_ok", s["t_step"]) > NO_RPM_ABORT_S:
+            why = "no RPM data from ESP32" if rpm is None else "RPM stuck at 0 (CKP signal lost?)"
+            self.stop_sweep(f"Aborted: {why}", stop_recording=True)
             return
         pos = self.fresh("pos", 1.0)
         if thr is not None and pos is None and now - s["t_step"] > 5:
@@ -523,6 +739,7 @@ class App(ctk.CTk):
             return
 
         # RPM hold: slow integral controller on servo angle
+        # angle change = RPM_KI * error * dt, limited to RPM_SLEW deg/s, angle kept in 0..ANGLE_MAX
         if rpm is not None:
             err = rpm_target - rpm
             step = max(-RPM_SLEW * dt, min(RPM_SLEW * dt, RPM_KI * err * dt))
@@ -530,20 +747,22 @@ class App(ctk.CTk):
             self.set_angle(s["angle"])
 
         if s["phase"] == "settle":
+            # in_band = RPM (and plate, if commanded) are close enough to their targets right now
             in_band = rpm is not None and abs(rpm_target - rpm) <= RPM_TOL
             if thr is not None:
                 in_band = in_band and pos is not None and abs(thr / 100.0 - pos) <= THR_TOL
             if in_band:
                 if s["t_ok"] is None:
-                    s["t_ok"] = now
+                    s["t_ok"] = now          # just entered the band: start the settle timer
                 ok = (now - s["t_ok"]) >= SETTLE_S
             else:
-                s["t_ok"] = None
+                s["t_ok"] = None             # left the band: settle timer starts over
                 ok = False
+            # settled, or gave up waiting: start the dwell either way (settled=0 is written to steps.csv)
             if ok or (now - s["t_step"]) > STEP_TIMEOUT_S:
                 s["phase"] = "dwell"
                 s["t_dwell_end"] = now + s["cfg"]["dwell_s"]
-                self.send(f"MARK {s['i'] + 1}")
+                self.send(f"MARK {s['i'] + 1}")   # ESP32 logs a MARK line with its own timestamp
                 self.steps_writer.writerow([s["i"] + 1, rpm_target, "" if thr is None else thr, int(ok),
                                             f"{now:.3f}", "" if rpm is None else f"{rpm:.0f}",
                                             "" if pos is None else f"{pos:.3f}"])
@@ -553,13 +772,15 @@ class App(ctk.CTk):
                     text_color=MUTED if ok else "#ffb347")
         elif s["phase"] == "dwell":
             if now >= s["t_dwell_end"]:
-                self.send("MARK 0")
+                self.send("MARK 0")          # MARK 0 = end of this step's dwell window
                 if not self.next_step():
-                    return
+                    return                   # sweep finished, don't reschedule
 
         self.sweep_job = self.after(TICK_MS, self.sweep_tick)
 
     def stop_sweep(self, message, stop_recording=False):
+        """End the sweep (if one is running): cancel the timer, close steps.csv, return servo/throttle to 0.
+        Safe to call when no sweep is running. stop_recording=True also presses STOP."""
         had = self.sweep is not None
         uses_thr = had and any(t is not None for _, t in self.sweep["steps"])
         if self.sweep_job:
@@ -576,7 +797,7 @@ class App(ctk.CTk):
                 self.send("THROTTLE 0")
             self.sweep_status.configure(text=message)
         if stop_recording and self.is_running:
-            self.toggle_state()
+            self.toggle_state()              # same as pressing STOP
 
     # ---------------- analysis ----------------
     def analyze_run(self):
@@ -584,23 +805,24 @@ class App(ctk.CTk):
         if self.is_running or self.csv is not None:
             self.name_feedback.configure(text="Stop recording before analyzing", text_color="#ff5c5c")
             return
-        if self.analysis is not None:
+        if self.analysis is not None:        # one analysis at a time
             return
         data_dir = os.path.abspath(DATA_DIR)
         start = data_dir if os.path.isdir(data_dir) else os.getcwd()
         run = filedialog.askdirectory(parent=self, title="Pick the RUN folder to analyze", initialdir=start)
-        if not run:
+        if not run:                          # user pressed Cancel
             return
         if not os.path.exists(os.path.join(run, "lj.bin")):
             self.name_feedback.configure(text="That is not a run folder (no lj.bin inside)", text_color="#ff5c5c")
             return
+        # tare = a run with the engine off, used to zero the pressure sensors
         tare = filedialog.askdirectory(parent=self, title="Pick the TARE folder (Cancel = analyze without a tare)",
                                        initialdir=self.tare_dir or os.path.dirname(run))
         if tare and not os.path.exists(os.path.join(tare, "lj.bin")):
             self.name_feedback.configure(text="That tare folder has no lj.bin inside", text_color="#ff5c5c")
             return
         script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "analyze_run.py")
-        cmd = [sys.executable, script, run]
+        cmd = [sys.executable, script, run]  # same Python interpreter that is running this GUI
         if tare:
             self.tare_dir = tare
             cmd += ["--tare", tare]
@@ -617,23 +839,24 @@ class App(ctk.CTk):
         self.analyze_button.configure(state="disabled")
         self.name_feedback.configure(text=f"Analyzing {os.path.basename(run)}...", text_color=MUTED)
         threading.Thread(target=work, daemon=True).start()
-        self.after(300, self.check_analysis)
+        self.after(300, self.check_analysis)  # check back on the main thread (tkinter isn't thread-safe)
 
     def check_analysis(self):
+        """Every 300 ms until the analysis finishes, then report the result and open the heatmap."""
         job = self.analysis
         if job is None:
             return
         res = job["result"]
-        if res is None:
+        if res is None:                      # still running
             self.after(300, self.check_analysis)
             return
         self.analysis = None
         self.analyze_button.configure(state="normal")
-        if isinstance(res, Exception):
+        if isinstance(res, Exception):       # the process could not even start
             self.name_feedback.configure(text=f"Could not start analysis: {res}", text_color="#ff5c5c")
             return
         print(res.stdout)
-        if res.returncode != 0:
+        if res.returncode != 0:              # script crashed: show its last error line
             print(res.stderr)
             lines = [ln for ln in (res.stderr or res.stdout).strip().splitlines() if ln.strip()]
             self.name_feedback.configure(text="Analysis failed: " + (lines[-1] if lines else "unknown error"),
@@ -659,7 +882,8 @@ class App(ctk.CTk):
 
     # ---------------- manual controls ----------------
     def send_name(self):
-        text = os.path.splitext(self.name_entry.get().strip())[0]
+        """Check the run name is a legal folder name and use it for the next run folders."""
+        text = os.path.splitext(self.name_entry.get().strip())[0]   # drop any extension like ".csv"
         try:
             validate_filename(text)
         except ValidationError as e:
@@ -669,6 +893,7 @@ class App(ctk.CTk):
         self.name_feedback.configure(text=f"Runs will be saved in {DATA_DIR}/{text}_<time>/", text_color=MUTED)
 
     def send_value(self):
+        """Manual servo angle (whole degrees, 0-180). Blocked during a sweep."""
         if self.sweep is not None:
             self.feedback.configure(text="Sweep is running - stop it first", text_color="#ff5c5c")
             return
@@ -684,11 +909,13 @@ class App(ctk.CTk):
         if not self.send(f"SPEED {value}"):
             self.feedback.configure(text="Did not send speed, ESP32 not connected", text_color="#ff5c5c")
             return
-        self.angle = float(value)
+        self.angle = float(value)            # so a sweep started later begins from this angle
         self.feedback.configure(text=f"Servo angle: {value}", text_color=MUTED)
         self.entry.delete(0, "end") # clear text entry box
 
     def send_throttle(self):
+        """Manual throttle plate position (0-100 %). Blocked during a sweep.
+        The ESP32 replies with '# ERR ...' if the throttle is not calibrated or is faulted."""
         if self.sweep is not None:
             self.feedback.configure(text="Sweep is running - stop it first", text_color="#ff5c5c")
             return
@@ -708,6 +935,7 @@ class App(ctk.CTk):
         self.thr_entry.delete(0, "end")
 
     def on_close(self):
+        """Window closed: put the servo back to 0, stop the ESP32 and LabJack, close files."""
         try:
             self.stop_sweep("")
             if self.ser and self.ser.is_open:
@@ -717,9 +945,11 @@ class App(ctk.CTk):
                 self.ser.close()
         except (serial.SerialException, AttributeError, OSError):
             pass
-        finally:
+        finally:                             # runs even if the serial part failed
             if self.job:
                 self.after_cancel(self.job)
+            if self.daq_job:
+                self.after_cancel(self.daq_job)
             if self.daq.running:
                 self.daq.stop()
             if self.csv:
@@ -727,6 +957,7 @@ class App(ctk.CTk):
             self.destroy()
 
     def reset_button(self):
+        """Put the START/STOP button back to START (used when starting fails or the serial link drops)."""
         self.is_running = False
         self.toggle_button.configure(text="START", state="normal", fg_color=START_FG, hover_color=START_HOVER, text_color=START_TEXT)
 
@@ -735,5 +966,5 @@ if __name__ == "__main__":
     app = App()
     try:
         app.mainloop()
-    except KeyboardInterrupt:
+    except KeyboardInterrupt:          # Ctrl+C in the terminal: shut down the same way as closing the window
         app.on_close()
