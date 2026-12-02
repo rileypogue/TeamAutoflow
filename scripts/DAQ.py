@@ -2,12 +2,17 @@
 #
 # Output (in outdir):
 #   lj.bin     float32 volts, interleaved by scan: np.fromfile(...).reshape(-1, n_channels)
-#   meta.json  channels, requested/actual scan rate, start times, scan count, errors
+#   meta.json  channels, requested/actual scan rate, start times, scan count, skipped scans, errors
+#
+# Live values for the GUI (updated ~10x per second while streaming):
+#   last_scan  average of each channel over the newest ~0.1 s block (for the live readout)
+#   health     dict of statistics on the last HEALTH_WINDOW_S of RAW AIN data (for the Health panel)
 
 import json
 import os
 import threading
 import time
+from collections import deque
 
 import numpy as np
 from labjack import ljm
@@ -16,13 +21,21 @@ FS = 15000  # Hz per channel, subject to change
 # AIN0-3: pressure sensors (volts). FIO_STATE: FIO0-7 as one 8-bit value; bit 0 = FIO0 = crank tooth signal.
 LJ_NAMES = ["AIN0", "AIN1", "AIN2", "AIN3", "FIO_STATE"]
 
+HEALTH_WINDOW_S = 1.0   # statistics are computed over this much of the newest raw data
+HP_WINDOW_S = 0.05      # high-pass for the common-mode check: subtract a 50 ms moving average, which removes
+                        # slow pressure changes (throttle transients) but keeps 60 Hz hum and intake pulses
+SKIPPED = -9999.0       # LJM fills skipped scans (device buffer overflow) with this value
+
+
 class LJLogger:
     def __init__(self, names=LJ_NAMES, fs=FS):
         self.names = list(names)
         self.fs = fs
+        self.ain_idx = [i for i, nm in enumerate(self.names) if nm.startswith("AIN")]   # columns used by health
         self._stop = threading.Event()
         self._thread = None
         self.last_scan = None
+        self.health = None
         self.info = {}
 
     @property
@@ -35,12 +48,15 @@ class LJLogger:
             raise RuntimeError("LabJack logger is already running")
         os.makedirs(outdir, exist_ok=True)
         self._stop.clear()
+        self.last_scan = None
+        self.health = None
         self.info = {
             "channels": self.names,
             "requested_fs": self.fs,
             "dtype": "float32",
             "layout": "interleaved by scan: [scan][channel], volts",
             "scans": 0,
+            "skipped_scans": 0,
             "errors": [],
             "retries": [],
         }
@@ -63,9 +79,31 @@ class LJLogger:
             except Exception:
                 pass
 
+    def _health(self, a, skipped, dev_backlog, ljm_backlog):
+        """Statistics on raw AIN data a (rows = scans, columns = AIN channels). Returns a plain dict
+        (built fresh each time, so the GUI thread never sees a half-updated one)."""
+        a = a.astype(np.float64)
+        h = {
+            "t": time.time(), "n": len(a), "fs": self.fs,
+            "names": [self.names[i] for i in self.ain_idx],
+            "min": a.min(axis=0).tolist(), "max": a.max(axis=0).tolist(), "std": a.std(axis=0).tolist(),
+            "skipped": skipped, "dev_backlog": dev_backlog, "ljm_backlog": ljm_backlog,
+            "ac_std": None, "corr": None,
+        }
+        w = max(1, int(self.fs * HP_WINDOW_S))
+        if len(a) > 2 * w:
+            # trailing moving average via cumulative sum, then subtract it = high-passed signal
+            cs = np.cumsum(np.vstack([np.zeros((1, a.shape[1])), a]), axis=0)
+            resid = a[w - 1:] - (cs[w:] - cs[:-w]) / w
+            h["ac_std"] = resid.std(axis=0).tolist()
+            with np.errstate(invalid="ignore", divide="ignore"):   # a constant channel gives NaN correlations
+                h["corr"] = np.nan_to_num(np.corrcoef(resid.T)).tolist()
+        return h
+
     def _run(self, outdir, minutes):
         h = None
         done = 0
+        skipped = 0
         try:
             h = ljm.openS("T7", "ANY", "ANY")
             try:
@@ -93,6 +131,8 @@ class LJLogger:
 
             scans_per_read = max(1, self.fs // 10)  # read ~10 times per second
             total = None if minutes is None else int(self.fs * 60 * minutes)
+            # rolling window of the newest raw AIN blocks for the health statistics
+            recent = deque(maxlen=max(1, round(HEALTH_WINDOW_S * self.fs / scans_per_read)))
 
             with open(os.path.join(outdir, "lj.bin"), "wb") as f:
                 started = False
@@ -116,16 +156,24 @@ class LJLogger:
 
                 while not self._stop.is_set() and (total is None or done < total):
                     data, dev_backlog, ljm_backlog = ljm.eStreamRead(h)
-                    np.asarray(data, dtype=np.float32).tofile(f)
-                    done += scans_per_read
                     arr = np.asarray(data, dtype=np.float32)
-                    arr.tofile(f)
-                    self.last_scan = arr.reshape(-1, len(self.names)).mean(axis=0)   # average of the last ~0.1 s
+                    arr.tofile(f)               # written ONCE (it used to be written twice)
+                    done += scans_per_read
+
+                    scans = arr.reshape(-1, n)
+                    bad = (scans == SKIPPED).any(axis=1)    # skipped scans: keep them in the file, leave out of stats
+                    skipped += int(bad.sum())
+                    good = scans[~bad]
+                    if len(good):
+                        self.last_scan = good.mean(axis=0)   # average of the last ~0.1 s (live readout)
+                        recent.append(good[:, self.ain_idx])
+                        self.health = self._health(np.concatenate(recent), skipped, dev_backlog, ljm_backlog)
                 f.flush()
         except Exception as e:
             self.info["errors"].append(f"LJ failed: {e}")
         finally:
             self.info["scans"] = done
+            self.info["skipped_scans"] = skipped
             if h is not None:
                 self.lj_cleanup(h)
                 try:

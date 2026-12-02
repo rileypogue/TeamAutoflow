@@ -22,7 +22,8 @@ import subprocess                              # run analyze_run.py as a separat
 import sys
 import threading                               # wait for the analysis process without freezing the window
 import time
-from collections import deque                  # short rolling history of RPM readings for the CKP check
+from collections import deque                  # short rolling histories (RPM readings, LabJack scans)
+import numpy as np                             # statistics for the live health checks
 from tkinter import filedialog                 # folder pickers for analysis
 from pathvalidate import validate_filename, ValidationError   # check the run name is a legal folder name
 from datetime import datetime
@@ -62,6 +63,24 @@ LJ_REQUIRED = True      # True: refuse to start / stop the recording if the LabJ
 LJ_START_GRACE_S = 3.0  # time allowed after START for the LabJack stream to deliver its first scans
 LJ_STALL_S = 2.0        # no new LabJack scan for this long while recording = stream died
 LJ_CHECK_MS = 500       # how often the watchdog runs while recording
+
+# ---- live health checks (Health panel, only while recording) ----
+# Analog checks use daq.health: statistics that DAQ.py computes on the last 1 s of RAW 15 kHz data
+# (min, max, std, and the high-passed "ac_std" / "corr" with slow pressure changes removed).
+AIN_MIN_SPAN_S = 0.5     # need at least this much LabJack data before judging
+AIN_LOW_V = 0.3          # transducer outputs 0.5-4.5 V: below this = unplugged / unpowered / open wire
+AIN_HIGH_V = 4.7         # above this = shorted to supply or ground offset
+AIN_FROZEN_STD = 0.0001  # V. std below this (less than one ADC count) = channel not changing at all = dead
+AIN_COMMON_STD = 0.05    # V. a channel counts as "swinging" if its high-passed signal has std above this
+AIN_COMMON_CORR = 0.95   # swinging channels that all correlate above this = common-mode (ground) noise
+# (the high-pass removes slow changes, so a MAP rise that moves every runner together during a
+#  throttle change is not mistaken for ground noise; real intake pulses differ runner to runner)
+
+THR_MAX_DUTY = 0.35      # MUST match MAX_DUTY in the ESP32 firmware
+PLATE_ERR_TOL = 0.05     # plate "stuck": |target - pos| above this (5 %) ...
+PLATE_STUCK_S = 1.0      # ... for longer than this
+PLATE_BIND_S = 2.0       # plate "binding": |cmd| at THR_MAX_DUTY for longer than this
+ENGINE_SAT_S = 3.0       # "engine not responding": servo at ANGLE_MAX and RPM below target for longer than this
 
 # ---- layout / look ----
 SWEEP_TOP_GAP = 90   # empty space above the "Auto sweep" section: raise to push it farther down the page
@@ -198,6 +217,9 @@ class App(ctk.CTk):
         self.latest = {}            # newest value per log type from the ESP32
         self.latest_t = {}          # PC time each of those arrived
         self.rpm_hist = deque(maxlen=500)   # (pc_time, rpm) for recent RPM lines, for the CKP health check
+        self.plate_bad_since = None         # health check timers: when each condition first became true
+        self.plate_bind_since = None
+        self.engine_sat_since = None
         self.sweep = None           # dict with the sweep's state while a sweep runs, else None
         self.sweep_job = None       # id of the scheduled sweep_tick timer
         self.steps_file = None      # open steps.csv (one row per sweep step)
@@ -292,6 +314,10 @@ class App(ctk.CTk):
                                      wraplength=380, justify="left", anchor="w")
         self.lj_label.pack(anchor="w", padx=24, pady=(6, 0))
 
+        # Health panel: ground noise, sensor range, frozen channels, throttle plate, engine response
+        self.health_label = ctk.CTkLabel(right, text="", wraplength=380, justify="left", anchor="w")
+        self.health_label.pack(anchor="w", padx=24, pady=(6, 0))
+
         # outlined button: re-run the port search (e.g. after unplugging the ESP32) and re-check the LabJack
         ctk.CTkButton(right, text="Reconnect ESP32 / LabJack", height=36, fg_color="transparent", border_width=2,
                       border_color=SILVER, hover_color=FIELD_BG, command=self.connect_serial).pack(fill="x", padx=24, pady=(10, 0))
@@ -362,6 +388,7 @@ class App(ctk.CTk):
         if not self.is_running:
             self.live_label.configure(text="Live readings appear here while recording", text_color=MUTED)
             self.signal_label.configure(text="")
+            self.health_label.configure(text="")
         else:
             # format one value, or '--' if it is older than max_age seconds
             def show(key, max_age, fmt):
@@ -390,7 +417,104 @@ class App(ctk.CTk):
             #   5. otherwise                      -> OK
             text, color = self.ckp_status()
             self.signal_label.configure(text=text, text_color=color)
+
+            # Health panel: every problem found, worst color wins
+            now = time.time()
+            issues = self.analog_health(now) + self.throttle_health(now) + self.engine_health(now)
+            if not issues:
+                h = self.daq.health
+                waiting = h is None or h["n"] < AIN_MIN_SPAN_S * h["fs"]
+                self.health_label.configure(text="Health: waiting for LabJack data..." if waiting
+                                            else "Health: all checks OK",
+                                            text_color=MUTED if waiting else "#7CCB7C")
+            else:
+                color = "#ff5c5c" if any(sev == "red" for sev, _ in issues) else "#ffb347"
+                self.health_label.configure(text="\n".join("⚠ " + msg for _, msg in issues), text_color=color)
         self.after(500, self.update_live)   # run again in 500 ms
+
+    # ---------------- live health checks ----------------
+    # Each check returns a list of (severity, message), severity "red" or "orange". Empty list = OK.
+
+    def analog_health(self, now):
+        """Ground/common-mode noise, out-of-range, frozen and skipped-scan checks, from the statistics
+        DAQ.py computes on the last second of raw AIN data (daq.health)."""
+        h = self.daq.health
+        # nothing yet, or stale (a frozen stream is reported by the check_daq watchdog instead)
+        if h is None or now - h["t"] > 1.0 or h["n"] < AIN_MIN_SPAN_S * h["fs"]:
+            return []
+        names = h["names"]
+        mins, maxs, std = np.array(h["min"]), np.array(h["max"]), np.array(h["std"])
+        issues = []
+
+        # 1. all swinging channels moving together = common-mode noise = grounding problem
+        if h["ac_std"] is not None:
+            swinging = np.where(np.array(h["ac_std"]) > AIN_COMMON_STD)[0]
+            if len(swinging) >= 2:
+                c = np.array(h["corr"])[np.ix_(swinging, swinging)]
+                pair_corr = c[~np.eye(len(swinging), dtype=bool)]
+                if pair_corr.min() > AIN_COMMON_CORR:
+                    pp = (maxs - mins)[swinging].max()
+                    issues.append(("red", f"Ground / common-mode noise: {', '.join(names[i] for i in swinging)} "
+                                          f"moving together ({pp:.2f} V p-p). Check LabJack GND to sensor GND."))
+
+        for i, nm in enumerate(names):
+            # 2. out of the transducer's 0.5-4.5 V output range
+            if mins[i] < AIN_LOW_V:
+                issues.append(("red", f"{nm} too low ({mins[i]:.2f} V): unplugged, unpowered or open wire"))
+            elif maxs[i] > AIN_HIGH_V:
+                issues.append(("red", f"{nm} too high ({maxs[i]:.2f} V): short to supply or ground offset"))
+            # 3. no change at all = dead channel (real sensors always show some noise)
+            if std[i] < AIN_FROZEN_STD:
+                issues.append(("orange", f"{nm} frozen at {mins[i]:.3f} V: dead or disconnected channel"))
+
+        # 4. LabJack dropped data (device buffer overflowed: USB or PC too slow)
+        if h["skipped"]:
+            issues.append(("orange", f"LabJack skipped {h['skipped']} scans this run (data gaps in lj.bin)"))
+        return issues
+
+    def throttle_health(self, now):
+        """Plate stuck / binding. Needs pos, target and cmd from the ESP32, which only come while
+        the throttle is calibrated and under control; otherwise the checks reset and stay quiet."""
+        pos, target, cmd = self.fresh("pos", 1.0), self.fresh("target", 1.0), self.fresh("cmd", 1.0)
+        if pos is None or target is None or cmd is None:
+            self.plate_bad_since = self.plate_bind_since = None
+            return []
+        issues = []
+        # remember when each condition started; clear the timer as soon as it stops being true
+        if abs(target - pos) > PLATE_ERR_TOL:
+            self.plate_bad_since = self.plate_bad_since or now
+        else:
+            self.plate_bad_since = None
+        if abs(cmd) >= THR_MAX_DUTY - 0.005:
+            self.plate_bind_since = self.plate_bind_since or now
+        else:
+            self.plate_bind_since = None
+
+        # binding is the more specific diagnosis, so report it instead of "stuck" when both are true
+        if self.plate_bind_since and now - self.plate_bind_since > PLATE_BIND_S:
+            issues.append(("red", f"Throttle plate binding: motor at max drive for {now - self.plate_bind_since:.0f} s "
+                                  f"(pos {pos * 100:.0f} %, target {target * 100:.0f} %)"))
+        elif self.plate_bad_since and now - self.plate_bad_since > PLATE_STUCK_S:
+            issues.append(("red", f"Throttle plate stuck: pos {pos * 100:.0f} % vs target {target * 100:.0f} % "
+                                  f"for {now - self.plate_bad_since:.0f} s"))
+        return issues
+
+    def engine_health(self, now):
+        """During a sweep: servo opened all the way (ANGLE_MAX) but RPM still below target."""
+        s = self.sweep
+        rpm = self.fresh("RPM", 1.5)
+        if s is None or rpm is None or s["i"] < 0:
+            self.engine_sat_since = None
+            return []
+        rpm_target = s["steps"][s["i"]][0]
+        if s["angle"] >= ANGLE_MAX - 0.5 and rpm < rpm_target - RPM_TOL:
+            self.engine_sat_since = self.engine_sat_since or now
+        else:
+            self.engine_sat_since = None
+        if self.engine_sat_since and now - self.engine_sat_since > ENGINE_SAT_S:
+            return [("orange", f"Engine not responding: servo at max ({ANGLE_MAX:g} deg) but RPM {rpm:.0f} "
+                               f"< target {rpm_target:.0f}")]
+        return []
 
     def ckp_status(self):
         """Judge the crank signal from the last CKP_WINDOW_S seconds of RPM readings. Returns (text, color)."""
@@ -541,6 +665,7 @@ class App(ctk.CTk):
         self.latest.clear()                  # forget values from the previous run
         self.latest_t.clear()
         self.rpm_hist.clear()
+        self.plate_bad_since = self.plate_bind_since = self.engine_sat_since = None
 
         try:
             self.ser.reset_input_buffer()    # throw away anything old sitting in the serial buffer
