@@ -732,6 +732,8 @@ class App(ctk.CTk):
             self.daq.health = None
             self.daq.last_scan = None
 
+        # fresh start: replace whatever the left-side message line said before (old errors included)
+        self.feedback.configure(text=f"Recording to {os.path.basename(self.run_dir)}", text_color=MUTED)
         print("run folder: ", self.run_dir)
         self.poll_serial()                   # start the 50 ms serial read loop
         if cfg:
@@ -772,7 +774,7 @@ class App(ctk.CTk):
             self.lj_label.configure(text=f"{problem} - recording stopped", text_color="#ff5c5c")
             self.stop_sweep("Aborted: LabJack problem")
             self.toggle_state()                               # same as pressing STOP
-            self.feedback.configure(text=problem, text_color="#ff5c5c")
+            self.lj_label.configure(text=f"{problem} - recording stopped", text_color="#ff5c5c")
             return
         else:
             self.lj_label.configure(text=f"{problem} (still recording ESP32 data)", text_color="#ffb347")
@@ -794,7 +796,9 @@ class App(ctk.CTk):
         self.daq.stop()
         errs = self.daq.info.get("errors")
         if errs:
-            self.feedback.configure(text=errs[-1], text_color="#ff5c5c")
+            # LabJack problems go on the LabJack status line (rewritten by the next START),
+            # not the left-side message line, so they don't linger after a later run works
+            self.lj_label.configure(text=f"LabJack error last run: {errs[-1]}", text_color="#ff5c5c")
 
     def finish_recording(self):
         """Read the last ESP32 lines into esp.csv and close it."""
