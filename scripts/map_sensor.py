@@ -13,11 +13,8 @@ import sys
 
 import numpy as np
 
-MAP_CAL_V = (0.5, 4.5)          # sensor volts at the two calibration points  (PLACEHOLDER)
-MAP_CAL_KPA = (10.0, 105.0)     # kPa absolute at those points                 (PLACEHOLDER)
-
-MAP_LJ_CHANNEL = "AIN4"         # old runs only: MAP was logged on the LabJack before it moved to the ESP32
-
+MAP_CAL_V = (0.25, 5)          # sensor volts at the two calibration points  
+MAP_CAL_KPA = (20, 300)     # kPa absolute at those points                
 
 def volts_to_map_kpa(v):
     """Sensor volts (scalar or array) -> kPa absolute, linear through the two cal points."""

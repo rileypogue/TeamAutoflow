@@ -60,7 +60,7 @@ RPM_MAX_SPREAD = 0.20       # (max - min) / median above this within the window 
 RPM_AGREE = 0.05            # crank-sensor RPM and pressure RPM (from DAQ.py) should agree within 5 %
 
 # ---- MAP sensor live check ----
-MAP_V_MIN, MAP_V_MAX = 0.2, 4.8   # sensor volts outside this = unplugged, unpowered or wrong divider ratio
+MAP_V_MIN, MAP_V_MAX = 1.371, 81.6   # sensor volts outside this = unplugged, unpowered or wrong divider ratio
 MAP_AMB_TOL_KPA = 5.0             # engine stopped: MAP should read ambient (BMP280) within this
 
 # ---- LabJack watchdog ----

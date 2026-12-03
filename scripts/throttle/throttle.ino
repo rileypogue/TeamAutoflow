@@ -1,11 +1,11 @@
 // Bosch throttle body + BTS7960 on ESP32 (Arduino core 3.x)
 // Stages: TEST -> CALIBRATE -> RUN. Change MODE and re-upload for each.
-// written by Austin & Cole
+// written by Austin & Cole using Claude
 
 #include <Arduino.h>
 
 enum Mode { TEST, CALIBRATE, RUN };
-const Mode MODE = TEST;
+const Mode MODE = CALIBRATE;
 
 // ---------- Pins (match your wiring) ----------
 const int SIGNAL_PIN = 4;                       // crank/tooth signal  - soldered in
@@ -17,7 +17,7 @@ const int I2C_SDA_PIN = 18, I2C_SCL_PIN = 19;   // ambient sensor - wired alread
 
 // ---------- Drive settings ----------
 const int   PWM_FREQ  = 15000;
-const int   PWM_BITS  = 12;
+const int   PWM_BITS  = 10;
 const int   PWM_MAX   = (1 << PWM_BITS) - 1;
 const float MAX_DUTY  = 0.35f;   // hard cap on motor drive (0..1). Raise slowly.
 const float CAL_DUTY  = 0.30f;   // drive level while finding the end stops

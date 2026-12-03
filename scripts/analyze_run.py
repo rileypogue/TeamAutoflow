@@ -14,7 +14,7 @@ matplotlib.use("Agg")          # no window: the GUI opens the saved PNG
 import matplotlib.pyplot as plt
 
 from pressure_rpm import rpm_from_pressure   # RPM from compression peaks, used when the CKP has no signal
-from map_sensor import volts_to_map_kpa, MAP_LJ_CHANNEL   # MAP sensor calibration (shared with the GUI)
+from map_sensor import volts_to_map_kpa   # MAP sensor calibration (shared with the GUI)
 
 # config
 PRESSURE_CHANNELS = ["AIN0", "AIN1", "AIN2", "AIN3"]
@@ -238,7 +238,7 @@ def analyze(run_dir, tare_dir=None):
     mean_v = {ch: float(np.mean(data[:, names.index(ch)])) for ch in PRESSURE_CHANNELS}
     dead = [ch for ch in PRESSURE_CHANNELS if mean_v[ch] < DEAD_CHANNEL_V]
     # MAP sensor: normally "map_v" in esp.csv (ESP32 GPIO1); LabJack AIN4 only for old runs
-    map_lj = volts_to_map_kpa(data[:, names.index(MAP_LJ_CHANNEL)]) if MAP_LJ_CHANNEL in names else None
+    map_lj = None
 
     windows, mode = build_windows(run_dir, meta, len(data), fs, esp)
     if not windows:

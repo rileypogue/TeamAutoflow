@@ -7,7 +7,7 @@
 // Pins: ESP32-C6-DevKitC-1
 const int SIGNAL_PIN = 4;                       // crank/tooth signal  - soldered in
 const int ESC_PIN = 5;                         // Predator throttle servo signal  - soldered in
-const int RPWM_PIN = 10, LPWM_PIN = 11;         // BTS7960 PWM inputs: connected to header pins
+const int RPWM_PIN = 11, LPWM_PIN = 10;         // BTS7960 PWM inputs: connected to header pins
 const int R_EN_PIN = 22, L_EN_PIN = 23;         // BTS7960 enables: connected to header pins
 const int TPS1_PIN = 2, TPS2_PIN = 3;           // throttle position sensors (ADC1_CH2, ADC1_CH3) : conected to throttle body 6 pin connector (add screw terminals)
 const int I2C_SDA_PIN = 18, I2C_SCL_PIN = 19;   // ambient sensor - wired already
@@ -50,7 +50,7 @@ const int   DIR       = 1;       // set to -1 if positive drive CLOSES the plate
 
 // thanks Austin!
 const bool  HAVE_CAL = true;
-const float CAL_CLOSED = 0.0531f, CAL_OPEN = 0.7192f, CAL_LIMP = 0.1091f, CAL_SUM0 = 0.9374f;
+const float CAL_CLOSED = 0.0591f, CAL_OPEN = 0.5701f, CAL_LIMP = 0.0944f, CAL_SUM0 = 0.6199f;
 const bool  CHECK_TPS2 = false;  // false = ignore TPS2 (its divider reads off); TPS1 is still range-checked
 
 //  PI servo motor -> throttle controller initial values (need to tune!!)
