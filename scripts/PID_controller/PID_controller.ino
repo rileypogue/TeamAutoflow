@@ -15,8 +15,8 @@ const int MAP_PIN = 1;
 
 // MAP sensor outputs 0.5-4.5 V, above what the ESP32 ADC can read (~3.1 V), so it goes through a
 // resistor divider. MAP_DIV = R2 / (R1 + R2) (R2 = resistor to ground). The code undoes it to get
-// the sensor's true voltage. MEASURE your two resistors and set this exactly.
-const float MAP_DIV = 0.60f;                    // e.g. R1 = 10k (top), R2 = 15k (bottom) -> 0.60
+// the sensor's true voltage. Measured: R1 = 3.1k (sensor -> pin), R2 = 5.5k (pin -> GND).
+const float MAP_DIV = 5.5f / (3.1f + 5.5f);     // = 0.6395; 4.5 V sensor -> 2.88 V at the pin
 
 
 // Electronic speed control for PWM
