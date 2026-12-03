@@ -5,12 +5,15 @@
 #include <Arduino.h>
 
 enum Mode { TEST, CALIBRATE, RUN };
-const Mode MODE = RUN;
+const Mode MODE = TEST;
 
 // ---------- Pins (match your wiring) ----------
-const int RPWM_PIN = 25, LPWM_PIN = 26;
-const int R_EN_PIN = 27, L_EN_PIN = 13;
-const int TPS1_PIN = 32, TPS2_PIN = 33;
+const int SIGNAL_PIN = 4;                       // crank/tooth signal  - soldered in
+const int ESC_PIN = 5;                         // Predator throttle servo signal  - soldered in
+const int RPWM_PIN = 11, LPWM_PIN = 10;         // BTS7960 PWM inputs: connected to header pins
+const int R_EN_PIN = 22, L_EN_PIN = 23;         // BTS7960 enables: connected to header pins
+const int TPS1_PIN = 2, TPS2_PIN = 3;           // throttle position sensors (ADC1_CH2, ADC1_CH3) : conected to throttle body 6 pin connector (add screw terminals)
+const int I2C_SDA_PIN = 18, I2C_SCL_PIN = 19;   // ambient sensor - wired already
 
 // ---------- Drive settings ----------
 const int   PWM_FREQ  = 15000;

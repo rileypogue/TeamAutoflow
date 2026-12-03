@@ -1,4 +1,4 @@
-from labjack import ljm
+import labjack-ljm
 
 
 h = ljm.openS("T7", "ANY", "ANY")
