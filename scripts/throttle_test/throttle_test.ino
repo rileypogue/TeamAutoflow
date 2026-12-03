@@ -39,7 +39,7 @@ const float         MOTOR_MAX_DUTY    = 0.35f;
 const unsigned long DRIVE_TIMEOUT_MS  = 3000;
 
 // ---------- PWM / measurement settings ----------
-const int   PWM_BITS   = 12;
+const int   PWM_BITS   = 10;
 const int   PWM_MAX    = (1 << PWM_BITS) - 1;
 int         pwmFreq    = 15000;       // change live with "freq <hz>"
 const float LOGIC_V    = 3.3f;        // ESP32 output HIGH level

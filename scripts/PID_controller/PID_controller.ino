@@ -42,7 +42,7 @@ volatile unsigned long avgPeriod = 0;
 
 // settings for throttle drive
 const int   PWM_FREQ  = 15000; // fast for smooth changes
-const int   PWM_BITS  = 12;
+const int   PWM_BITS  = 10;
 const int   PWM_MAX   = (1 << PWM_BITS) - 1;
 const float MAX_DUTY  = 0.35f;   // hard cap on motor drive (0..1). Raise slowly.
 const float CAL_DUTY  = 0.30f;   // drive level while finding the end stops
