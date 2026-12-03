@@ -14,7 +14,7 @@ matplotlib.use("Agg")          # no window: the GUI opens the saved PNG
 import matplotlib.pyplot as plt
 
 from pressure_rpm import rpm_from_pressure   # RPM from compression peaks, used when the CKP has no signal
-from map_sensor import volts_to_map_kpa   # MAP sensor calibration (shared with the GUI)
+from map_sensor import volts_to_map_kpa
 
 # config
 PRESSURE_CHANNELS = ["AIN0", "AIN1", "AIN2", "AIN3"]
@@ -35,6 +35,8 @@ THR_BIN = 10
 MAP_BREAKPOINTS = [20, 30, 40, 50, 60, 70, 80]   # kPa abs rows of the VE table (ambient in Golden ~83 kPa)
 USE_IVC_PHASING = False        # True = phase the trough to intake-valve-closing via CKP (see cylinder_trapped_at_ivc, not finished)
 TROUGH_PCTL = 3                # robust low percentile for the intake trough, so one noisy sample can't set it
+MAP_MIN_SPAN_KPA = 10.0        # MAP must vary at least this much across the run to build an RPM x MAP table;
+                               # otherwise (flat MAP, e.g. throttle not restricting the intake) use RPM x throttle
 RPM_AGREE = 0.05               # CKP RPM is used only if it is within 5 % of the pressure RPM (when both exist);
                                # otherwise the CKP is assumed noisy and the pressure RPM is used
 
@@ -238,7 +240,7 @@ def analyze(run_dir, tare_dir=None):
     mean_v = {ch: float(np.mean(data[:, names.index(ch)])) for ch in PRESSURE_CHANNELS}
     dead = [ch for ch in PRESSURE_CHANNELS if mean_v[ch] < DEAD_CHANNEL_V]
     # MAP sensor: normally "map_v" in esp.csv (ESP32 GPIO1); LabJack AIN4 only for old runs
-    map_lj = None
+    map_lj = None 
 
     windows, mode = build_windows(run_dir, meta, len(data), fs, esp)
     if not windows:
@@ -255,11 +257,15 @@ def analyze(run_dir, tare_dir=None):
         live = [ch for ch in PRESSURE_CHANNELS if ch not in dead]
         rpm_p = (rpm_from_pressure(np.column_stack([gauge[ch][i0:i1] for ch in live]), fs,
                                    MIN_PEAK_PROMINENCE_KPA)[0] if live else float("nan"))
-        if rpm_ckp == rpm_ckp and (rpm_p != rpm_p or abs(rpm_ckp - rpm_p) <= RPM_AGREE * rpm_p):
-            rpm, rpm_src = rpm_ckp, "ckp"            # CKP works (and agrees with pressure, if available)
+        if rpm_ckp == rpm_ckp and rpm_p == rpm_p and abs(rpm_ckp - rpm_p) <= RPM_AGREE * rpm_p:
+            rpm, rpm_src = rpm_ckp, "ckp"            # CKP works and the pressure peaks confirm it
         elif rpm_p == rpm_p:
             rpm, rpm_src = rpm_p, "pressure"         # no CKP signal, or CKP disagrees (noise)
+        elif rpm_ckp == rpm_ckp and not live:
+            rpm, rpm_src = rpm_ckp, "ckp"            # no pressure channels to check against: trust the CKP
         else:
+            # no compression peaks = engine not turning (or not compressing), so any CKP "RPM" here is
+            # noise - e.g. 4000-7000 rpm from FIO0 while every cylinder sat at atmospheric pressure
             rpm, rpm_src = float("nan"), "none"
         amb = esp_value(esp, ["amb_P"], w["t0"], w["t1"], pad=5.0)
         if amb != amb:
@@ -510,9 +516,15 @@ def main():
     run_name = os.path.basename(os.path.normpath(a.run))
     write_csv(rows, os.path.join(a.run, "results.csv"))
     trace_plot(trace_pick, fs, os.path.join(a.run, "traces.png"))
-    if any(r["map_kpa"] == r["map_kpa"] for r in rows):     # MAP sensor data -> RPM x MAP table
+    # MAP values from windows where the engine was turning
+    maps = [r["map_kpa"] for r in rows if r["map_kpa"] == r["map_kpa"] and r["rpm_meas"] == r["rpm_meas"]]
+    map_span = (max(maps) - min(maps)) if maps else 0.0
+    if map_span >= MAP_MIN_SPAN_KPA:                       # MAP varies -> RPM x MAP table
         heatmap_map(rows, mode, os.path.join(a.run, "ve_heatmap.png"), run_name, dead, tared)
-    else:                                                  # no load -> RPM x throttle
+    else:                                                  # no MAP, or MAP flat -> RPM x throttle
+        if maps:
+            print(f"NOTE: MAP only varied {map_span:.1f} kPa while running (< {MAP_MIN_SPAN_KPA:g}), so the table "
+                  "is RPM x throttle. Check that the throttle actually restricts the intake and the MAP calibration.")
         heatmap(rows, mode, os.path.join(a.run, "ve_heatmap.png"), run_name, dead, tared)
 
     print(f"{run_name}: {mode} run, {len(rows)} windows, fs={fs:.0f} Hz, ambient {run_amb:.2f} kPa")
