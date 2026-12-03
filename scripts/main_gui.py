@@ -406,7 +406,8 @@ class App(ctk.CTk):
                 "RPM (pressure):  " + ("--" if self.pressure_rpm() is None else f"{self.pressure_rpm():.0f}"),
                 "Throttle plate:  " + ("--" if pos is None else f"{pos * 100:.0f} %"),
                 "MAP:  " + ("--" if self.fresh("map_v", 1.0) is None
-                            else f"{float(volts_to_map_kpa(self.fresh('map_v', 1.0))):.1f} kPa"),
+                            else f"{float(volts_to_map_kpa(self.fresh('map_v', 1.0))):.1f} kPa"
+                                 f"  ({self.fresh('map_v', 1.0):.3f} V)"),   # raw sensor volts, for calibrating
                 "Ambient temp:  " + show("amb_T", 12.0, "{:.1f} C"),       # ESP sends ambient every 10 s,
                 "Ambient pressure:  " + show("amb_P", 12.0, "{:.2f} kPa"), # so allow 12 s before showing '--'
             ]
