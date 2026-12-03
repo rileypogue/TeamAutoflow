@@ -7,15 +7,27 @@
 //   - "walk" steps through every pin state one at a time and waits for Enter,
 //     telling you what the meter should read at each step.
 //
-// Pins match throttle/throttle.ino (the bench ESP32 used for throttle testing).
+// Pins: ESP32-C6 uses the PID_controller.ino / wiring.yaml pins, original ESP32 uses throttle/throttle.ino's.
 
 #include <Arduino.h>
 #include "driver/gpio.h"
 
-// ---------- Pins (same as throttle/throttle.ino) ----------
+// ---------- Pins: picked by the chip you compile for ----------
+// The ESP32-C6 has no GPIO 32/33, and its GPIO 24-30 are wired to the SPI flash chip. Driving
+// 25/26/27 on a C6 cuts off the flash and the board crashes and reboots over and over.
+#if CONFIG_IDF_TARGET_ESP32C6
+// ESP32-C6-DevKitC-1: same pins as PID_controller.ino and data/wiring.yaml
+const int RPWM_PIN = 10, LPWM_PIN = 11;
+const int R_EN_PIN = 22, L_EN_PIN = 23;
+const int TPS1_PIN = 2,  TPS2_PIN = 3;
+#elif CONFIG_IDF_TARGET_ESP32
+// Original ESP32 (the bench board): same pins as throttle/throttle.ino
 const int RPWM_PIN = 25, LPWM_PIN = 26;
 const int R_EN_PIN = 27, L_EN_PIN = 13;
 const int TPS1_PIN = 32, TPS2_PIN = 33;
+#else
+#error "No pin map for this chip. Add one above (ESP32 and ESP32-C6 are set up)."
+#endif
 
 // ---------- Safety ----------
 // true  = throttle motor is plugged into M+/M-: duty is capped and drive auto-stops
