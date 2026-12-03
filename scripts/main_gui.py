@@ -29,6 +29,7 @@ from pathvalidate import validate_filename, ValidationError   # check the run na
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from DAQ import LJLogger                       # our LabJack streaming class (DAQ.py)
+from map_sensor import volts_to_map_kpa        # MAP sensor calibration, shared with analyze_run.py
 try:
     from labjack import ljm                    # only used for the quick "is a LabJack plugged in?" check
 except ImportError:
@@ -57,6 +58,10 @@ CKP_WINDOW_S = 1.0          # judge the signal on the RPM readings from the last
 RPM_MAX_PLAUSIBLE = 16000   # CBR600RR redline is ~15k; anything above this is noise
 RPM_MAX_SPREAD = 0.20       # (max - min) / median above this within the window = jumping around = noise
 RPM_AGREE = 0.05            # crank-sensor RPM and pressure RPM (from DAQ.py) should agree within 5 %
+
+# ---- MAP sensor live check ----
+MAP_V_MIN, MAP_V_MAX = 0.2, 4.8   # sensor volts outside this = unplugged, unpowered or wrong divider ratio
+MAP_AMB_TOL_KPA = 5.0             # engine stopped: MAP should read ambient (BMP280) within this
 
 # ---- LabJack watchdog ----
 LJ_REQUIRED = False     # False: record ESP32 data even if the LabJack is missing or stops (it only warns).
@@ -400,6 +405,8 @@ class App(ctk.CTk):
                 "RPM (crank sensor):  " + show("RPM", 1.5, "{:.0f}"),
                 "RPM (pressure):  " + ("--" if self.pressure_rpm() is None else f"{self.pressure_rpm():.0f}"),
                 "Throttle plate:  " + ("--" if pos is None else f"{pos * 100:.0f} %"),
+                "MAP:  " + ("--" if self.fresh("map_v", 1.0) is None
+                            else f"{float(volts_to_map_kpa(self.fresh('map_v', 1.0))):.1f} kPa"),
                 "Ambient temp:  " + show("amb_T", 12.0, "{:.1f} C"),       # ESP sends ambient every 10 s,
                 "Ambient pressure:  " + show("amb_P", 12.0, "{:.2f} kPa"), # so allow 12 s before showing '--'
             ]
@@ -422,7 +429,7 @@ class App(ctk.CTk):
 
             # Health panel: every problem found, worst color wins
             now = time.time()
-            issues = (self.analog_health(now) + self.rpm_agreement(now)
+            issues = (self.analog_health(now) + self.rpm_agreement(now) + self.map_health()
                       + self.throttle_health(now) + self.engine_health(now))
             if not issues:
                 h = self.daq.health
@@ -529,6 +536,24 @@ class App(ctk.CTk):
         if abs(ckp - rp) > RPM_AGREE * rp:
             return [("orange", f"Crank sensor {ckp:.0f} RPM vs pressure {rp:.0f} RPM disagree "
                                f"(> {RPM_AGREE * 100:.0f} %)")]
+        return []
+
+    def map_health(self):
+        """MAP sensor sanity: voltage in range, and reads ambient when the engine is stopped.
+        Quiet if the firmware isn't sending map_v (older firmware)."""
+        v = self.fresh("map_v", 1.0)
+        if v is None:
+            return []
+        if not MAP_V_MIN <= v <= MAP_V_MAX:
+            return [("red", f"MAP sensor at {v:.2f} V: out of range (unplugged, unpowered or wrong divider)")]
+        amb = self.fresh("amb_P", 12.0)
+        recent = [r for t, r in self.rpm_hist if t >= time.time() - CKP_WINDOW_S]
+        stopped = self.pressure_rpm() is None and (not recent or max(recent) == 0)
+        if amb is not None and stopped:
+            m = float(volts_to_map_kpa(v))
+            if abs(m - amb) > MAP_AMB_TOL_KPA:
+                return [("orange", f"Engine stopped but MAP reads {m:.1f} kPa vs ambient {amb:.1f} kPa: "
+                                   f"check MAP_CAL in map_sensor.py and MAP_DIV in the firmware")]
         return []
 
     def engine_health(self, now):
@@ -732,6 +757,8 @@ class App(ctk.CTk):
             self.daq.health = None
             self.daq.last_scan = None
 
+        # fresh start: replace whatever the left-side message line said before (old errors included)
+        self.feedback.configure(text=f"Recording to {os.path.basename(self.run_dir)}", text_color=MUTED)
         print("run folder: ", self.run_dir)
         self.poll_serial()                   # start the 50 ms serial read loop
         if cfg:
@@ -772,7 +799,7 @@ class App(ctk.CTk):
             self.lj_label.configure(text=f"{problem} - recording stopped", text_color="#ff5c5c")
             self.stop_sweep("Aborted: LabJack problem")
             self.toggle_state()                               # same as pressing STOP
-            self.feedback.configure(text=problem, text_color="#ff5c5c")
+            self.lj_label.configure(text=f"{problem} - recording stopped", text_color="#ff5c5c")
             return
         else:
             self.lj_label.configure(text=f"{problem} (still recording ESP32 data)", text_color="#ffb347")
@@ -794,7 +821,9 @@ class App(ctk.CTk):
         self.daq.stop()
         errs = self.daq.info.get("errors")
         if errs:
-            self.feedback.configure(text=errs[-1], text_color="#ff5c5c")
+            # LabJack problems go on the LabJack status line (rewritten by the next START),
+            # not the left-side message line, so they don't linger after a later run works
+            self.lj_label.configure(text=f"LabJack error last run: {errs[-1]}", text_color="#ff5c5c")
 
     def finish_recording(self):
         """Read the last ESP32 lines into esp.csv and close it."""

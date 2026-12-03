@@ -11,6 +11,12 @@ const int RPWM_PIN = 10, LPWM_PIN = 11;         // BTS7960 PWM inputs: connected
 const int R_EN_PIN = 22, L_EN_PIN = 23;         // BTS7960 enables: connected to header pins
 const int TPS1_PIN = 2, TPS2_PIN = 3;           // throttle position sensors (ADC1_CH2, ADC1_CH3) : conected to throttle body 6 pin connector (add screw terminals)
 const int I2C_SDA_PIN = 18, I2C_SCL_PIN = 19;   // ambient sensor - wired already
+const int MAP_PIN = 1;                          
+
+// MAP sensor outputs 0.5-4.5 V, above what the ESP32 ADC can read (~3.1 V), so it goes through a
+// resistor divider. MAP_DIV = R2 / (R1 + R2) (R2 = resistor to ground). The code undoes it to get
+// the sensor's true voltage. MEASURE your two resistors and set this exactly.
+const float MAP_DIV = 0.60f;                    // e.g. R1 = 10k (top), R2 = 15k (bottom) -> 0.60
 
 
 // Electronic speed control for PWM
@@ -45,6 +51,7 @@ const int   DIR       = 1;       // set to -1 if positive drive CLOSES the plate
 // thanks Austin!
 const bool  HAVE_CAL = true;
 const float CAL_CLOSED = 0.0531f, CAL_OPEN = 0.7192f, CAL_LIMP = 0.1091f, CAL_SUM0 = 0.9374f;
+const bool  CHECK_TPS2 = false;  // false = ignore TPS2 (its divider reads off); TPS1 is still range-checked
 
 //  PI servo motor -> throttle controller initial values (need to tune!!)
 const float KP = 1.5f, KI = 0.5f; // planning on no D for this system
@@ -144,8 +151,19 @@ float readPin(int pin, int n = 8) {
 
 // safety check for throttle readings. if reading is 1.0 or 0.0 theres probably a short or broken wire or something isn't connected correctly because throttle never sits all the way closed or open
 bool plausible(float a, float b, float sum0) {
-  if (a < 0.02f || a > 0.98f || b < 0.02f || b > 0.98f) return false;
+  if (a < 0.02f || a > 0.98f) return false;          // TPS1 disconnected / shorted (always checked)
+  if (!CHECK_TPS2) return true;                      // TPS2 ignored
+  if (b < 0.02f || b > 0.98f) return false;
   return fabsf((a + b) - sum0) < 0.08f;
+}
+
+// read the MAP sensor and return its TRUE output voltage (divider undone).
+// analogReadMilliVolts uses the chip's factory ADC calibration, so it's more accurate than raw counts.
+float readMapVolts() {
+  uint32_t mv = 0;
+  for (int i = 0; i < 8; i++) mv += analogReadMilliVolts(MAP_PIN);  // average 8 calibrated reads (mV)
+  float vPin = (mv / 8.0f) / 1000.0f;   // volts at the pin (after the divider)
+  return vPin / MAP_DIV;                // back to the sensor's real 0.5-4.5 V
 }
 
 
@@ -307,6 +325,7 @@ void setup() {
   analogReadResolution(12); // native resolution of esp32
   analogSetPinAttenuation(TPS1_PIN, ADC_11db); // we expect to see about 3.0V input so we need to attenuate because the internal ADC can only read 0-1V
   analogSetPinAttenuation(TPS2_PIN, ADC_11db);
+  analogSetPinAttenuation(MAP_PIN, ADC_11db);   // MAP after the divider can reach ~2.7 V: widest range
 
   haveAmbient = ambientBegin();
   rx.reserve(64); // recieved string to collect incoming commands from computer. allocates bytes upfront to avoid memory fragmentation
@@ -367,15 +386,18 @@ void loop() {
     }
   }
 
-  // throttle log (25 Hz)
-  if (!faulted && (nowUs - lastLogUs >= LOG_PERIOD_US)) {
+  // 25 Hz log: MAP always, throttle values only while the throttle isn't faulted
+  if (nowUs - lastLogUs >= LOG_PERIOD_US) {
     lastLogUs = nowUs;
     int64_t t = esp_timer_get_time();
-    emit(t, "tps1", lastTps1);
-    if (gCal && ctrlOn) {
-      emit(t, "pos", pos);
-      emit(t, "target", target);
-      emit(t, "cmd", lastCmd);
+    emit(t, "map_v", readMapVolts());   // MAP sensor volts (analysis/GUI convert to kPa), logged even if faulted
+    if (!faulted) {
+      emit(t, "tps1", lastTps1);
+      if (gCal && ctrlOn) {
+        emit(t, "pos", pos);
+        emit(t, "target", target);
+        emit(t, "cmd", lastCmd);
+      }
     }
   }
 
